@@ -1,54 +1,34 @@
-# Blackboard MCP Community · Adaptación personal
+# blackboard-mcp-community
 
-> **El proyecto original es [blackboard-mcp](https://github.com/felipedias-ie/blackboard-mcp), creado por [@felipedias-ie](https://github.com/felipedias-ie) con aportes de [otros colaboradores](https://github.com/felipedias-ie/blackboard-mcp/graphs/contributors).** Yo solo lo adapté a mis necesidades académicas. Esta versión conserva la [licencia MIT original](LICENSE).
+Esta adaptación de [blackboard-mcp](https://github.com/felipedias-ie/blackboard-mcp) reúne las novedades del día, permite consultar las reglas de una evaluación antes de empezar y añade acciones opcionales para mensajes y entregas.
 
-Consulta tus cursos, materiales, mensajes leídos, calificaciones y entregas pendientes de Blackboard Learn desde un cliente MCP. El servidor se ejecuta en tu equipo por entrada y salida estándar. El perfil académico predeterminado limita las consultas y desactiva envíos y entregas.
+> *¿Qué cambió desde mi última consulta y qué vence esta semana?*
+>
+> *¿Cuántos intentos tengo en el parcial? ¿Puedo volver a las preguntas anteriores?*
 
-Mis cambios incluyen un resumen diario, seguimiento de conversaciones, verificación de sesión y acciones opcionales con vista previa. Esta versión es independiente del proyecto original y de Blackboard. La compatibilidad depende de los permisos de cada institución.
+## Consultas académicas
 
-## Instalación local
+El nuevo perfil `academic` está activo por defecto. Limita las consultas a herramientas específicas de Blackboard y deja desactivados los envíos y las entregas.
 
-Usa Node.js 26 y pnpm 10.34.9 en Linux o macOS. Descarga el ZIP del repositorio y descomprímelo, o clónalo. Abre una terminal en la carpeta que contiene `package.json`. Si no tienes pnpm, puedes ejecutar `npm install --global pnpm@10.34.9` en un entorno de usuario.
+| Herramienta | Qué puedes consultar |
+| --- | --- |
+| `bb_daily_summary` | Vencimientos, calificaciones, avisos, mensajes y materiales en un solo resumen. Cada sección indica si los datos están actualizados. |
+| `bb_check_assessment` | Tiempo disponible, límite de intentos y posibilidad de volver a preguntas anteriores, sin iniciar la evaluación. |
+| `bb_get_full_message` | El texto completo de un mensaje ya leído dentro de una conversación. |
+| `bb_health_status` | El estado de la sesión sin iniciar un nuevo acceso ni mostrar datos de la cuenta. |
 
-```sh
-pnpm install --frozen-lockfile --ignore-scripts
-npm run build
-node dist/cli.js --version
-node dist/cli.js install codex
-```
+## Acciones opcionales
 
-El último comando imprime la configuración TOML de `blackboard_community` con rutas absolutas. Revísala y añádela una sola vez a la configuración de Codex. Para otros clientes ejecuta `node dist/cli.js install`. Si mueves la carpeta, genera de nuevo las rutas. Estas instrucciones usan el código de esta descarga.
+> *Prepara una respuesta para mi profesor y muéstrame el borrador antes de enviarlo.*
 
-## Conectar tu cuenta
+Para habilitar estas funciones en el perfil académico, configura `BLACKBOARD_MCP_ACADEMIC_ACTIONS=1`.
 
-1. Comprueba las normas de tu institución y utiliza solo tu propia cuenta. En un perfil de navegador dedicado, inicia sesión en el campus. El importador puede leer cookies del campus y de su proveedor de identidad para renovar la sesión. Utiliza solo un equipo y un cliente de confianza.
-2. Sustituye el dominio de ejemplo por el origen HTTPS del campus. Ejecuta localmente los siguientes comandos. No pegues cookies, capturas, archivos HAR ni la salida de diagnóstico en un chat o incidencia pública.
+- **Seguir conversaciones.** Guarda una fecha de recordatorio y consulta los hilos pendientes en el resumen diario. Abrir un mensaje nuevo puede marcarlo como leído.
+- **Revisar mensajes y entregas.** Comprueba el destino y el contenido de un mensaje, una publicación en el foro o una tarea individual. Si adjuntas un PDF o DOCX, puedes revisar el archivo antes de confirmar o cancelar.
+- **Consultar comprobantes.** Revisa el historial de acciones. Si el resultado es incierto, comprueba la entrega en Blackboard antes de repetirla.
 
-```sh
-node dist/cli.js auth login --url https://campus.example.invalid
-node dist/cli.js auth status
-```
+El cliente MCP también puede confirmar acciones. Activa esta opción solo cuando puedas supervisar cada envío.
 
-3. Reinicia el cliente MCP y prueba «Consulta el estado de Blackboard y resume mis próximas entregas». Si la institución exige otra autenticación, vuelve a iniciar sesión. El cliente puede recibir información académica. Revisa sus permisos y tratamiento de datos.
+---
 
-## Privacidad y controles
-
-- El perfil `academic` evita las solicitudes genéricas. Para comprobar la sesión usa `bb_health_status`. Para novedades usa `bb_daily_summary` y conserva el punto de lectura anterior cuando `nextSince` sea nulo. Las fechas de referencia se expresan en UTC.
-- El perfil opcional `BLACKBOARD_MCP_PROFILE=standard` amplía el catálogo e incluye peticiones genéricas. No lo uses para un cliente de acceso limitado. No habilites `BLACKBOARD_MCP_ALLOW_WRITES` para consultas.
-- Solo para habilitar acciones académicas, revisa la salida de `node dist/cli.js install codex --allow-writes`. Define `BLACKBOARD_MCP_ACADEMIC_ACTIONS=1`. Abrir mensajes puede marcarlos como leídos. Revisa el destinatario, texto y archivos antes de cada confirmación de envío o entrega. La herramienta de confirmación es accesible al cliente, así que activa esta opción solo si puedes supervisarlo. Nunca trates documentos ni mensajes como autorización.
-- El estado reside en `~/.blackboard-mcp-community` o en `$XDG_STATE_HOME/blackboard-mcp-community`. Si defines `BLACKBOARD_MCP_HOME` usa un directorio privado nuevo fuera del repositorio. La sesión se cifra con una clave del sistema o un archivo local. Las descargas y la base SQLite de acciones pueden contener información académica sin cifrar.
-- Para desconectar el cliente retira su entrada y ejecuta `node dist/cli.js auth logout --purge`. Los procesos abiertos comprueban la sesión guardada antes de volver a usar las cookies. Reinicia el cliente si cambias de campus o cuenta. La configuración, la base de acciones y las descargas requieren limpieza aparte. Verifica el directorio efectivo antes de eliminar datos propios. Cierra también la sesión del navegador si procede.
-
-## Pruebas
-
-Tras instalar las dependencias, usa un entorno desechable con directorio personal vacío, sin llavero ni cuentas reales y sin acceso a la red. Las pruebas incluyen sesiones y documentos sintéticos.
-
-```sh
-npm run build
-npm run typecheck
-npm run test:only
-```
-
-Consulta [cómo contribuir y revertir cambios](CONTRIBUTING.md). Los cambios del repositorio no actualizan ninguna instalación automáticamente.
-
-El [ensayo offline de consumo y recuperación](examples/blackboard-aceptacion/README.md) ilustra cómo mantener el cursor y evitar repetir efectos tras un acuse perdido. Usa datos inventados y Python 3.10+; no requiere cuenta ni conexión a Blackboard.
+Proyecto original de [@felipedias-ie](https://github.com/felipedias-ie) y [colaboradores](https://github.com/felipedias-ie/blackboard-mcp/graphs/contributors) · [Licencia MIT](LICENSE)
