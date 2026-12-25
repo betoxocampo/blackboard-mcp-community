@@ -1,0 +1,12 @@
+{
+  "since": 10, "nextSince": null, "complete": false,
+  "sections": {"alerts": "ok", "cancellationCandidates": "ok"},
+  "alerts": [
+    {"id":"luna","action":"recordar","date":"2040-05-10","revision":1},
+    {"id":"sol","action":"revisar","date":"2040-05-12","revision":1}
+  ],
+  "cancellationCandidates": [
+    {"id":"luna","action":"recordar","date":"2040-05-10","revision":1},
+    {"id":"luna","action":"revisar","date":"2040-05-10","revision":1}
+  ]
+}

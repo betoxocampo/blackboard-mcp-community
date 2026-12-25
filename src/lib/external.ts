@@ -138,7 +138,7 @@ export async function fetchExternalDocument(
       // Explicitly no cookies and no auth: this is a third-party host.
       credentials: 'omit',
       redirect: 'follow',
-      headers: { Accept: '*/*', 'User-Agent': 'blackboard-mcp' },
+      headers: { Accept: '*/*', 'User-Agent': 'blackboard-mcp-community' },
       signal: AbortSignal.timeout(60_000),
     });
   } catch (cause) {

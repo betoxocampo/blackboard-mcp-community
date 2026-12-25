@@ -3,6 +3,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getClient, guard, text, table, when, clip, section, relativeDue } from './helpers.js';
 import { courseLabel, type BbAnnouncement, type Paged } from '../client/index.js';
 import { htmlToText } from '../lib/extract.js';
+import { isAcademicProfile } from '../config.js';
+import { BlackboardError } from '../lib/errors.js';
 
 export function registerCommsTools(server: McpServer): void {
   server.registerTool(
@@ -171,6 +173,9 @@ export function registerCommsTools(server: McpServer): void {
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     guard('bb_list_conversations', async ({ courseId, conversationId, limit }) => {
+      if (isAcademicProfile() && conversationId) {
+        throw new BlackboardError('FORBIDDEN', 'Use bb_get_full_message to read a confirmed already-read thread in the Academic profile.');
+      }
       const client = await getClient();
       const label = await client.courseName(courseId);
 
@@ -198,9 +203,9 @@ export function registerCommsTools(server: McpServer): void {
             rows.map((c) => ({
               conversationId: c.id,
               subject: clip(c.subject ?? c.title, 50),
-              messages: c.messageCount,
+              messages: c.messageCount ?? c.totalCount,
               unread: c.unreadCount || undefined,
-              modified: when(c.modifiedDate ?? c.createdDate),
+              modified: when(c.updatedDate ?? c.modifiedDate ?? c.createdDate),
             })),
           ),
         ].join('\n'),

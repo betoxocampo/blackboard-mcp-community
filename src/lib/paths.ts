@@ -10,8 +10,8 @@ export function stateDir(): string {
   const override = process.env.BLACKBOARD_MCP_HOME;
   if (override) return override;
   const xdg = process.env.XDG_STATE_HOME;
-  if (xdg) return join(xdg, 'blackboard-mcp');
-  return join(homedir(), '.blackboard-mcp');
+  if (xdg) return join(xdg, 'blackboard-mcp-community');
+  return join(homedir(), '.blackboard-mcp-community');
 }
 
 export const configPath = (): string => join(stateDir(), 'config.json');
@@ -29,7 +29,7 @@ export function downloadDir(): string {
 }
 
 export function scratchDir(): string {
-  return join(tmpdir(), 'blackboard-mcp');
+  return join(tmpdir(), 'blackboard-mcp-community');
 }
 
 /** Creates a directory with owner-only permissions, idempotently. */

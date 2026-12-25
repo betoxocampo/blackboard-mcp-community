@@ -17,9 +17,9 @@ import { log } from '../lib/logger.js';
  * cross-checked against several independent open-source clients.
  *
  * Placeholders are `{name}`, substituted by `expand()`. Every template is
- * overridable from `~/.blackboard-mcp/endpoints.json` so a tenant on a
+ * overridable from `~/.blackboard-mcp-community/endpoints.json` so a tenant on a
  * different Learn release, or behind a path-rewriting proxy, can be corrected
- * without a code change. See `blackboard-mcp har import`.
+ * without a code change. See `blackboard-mcp-community har import`.
  */
 export const DEFAULT_ENDPOINTS = {
   // ── identity & session ──────────────────────────────────────────────────

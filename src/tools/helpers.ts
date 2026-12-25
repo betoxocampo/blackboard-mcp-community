@@ -1,6 +1,7 @@
 import { BlackboardClient } from '../client/index.js';
 import { toBlackboardError } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
+import { isAcademicProfile } from '../config.js';
 
 /** The shape an MCP tool handler must return. */
 export interface ToolResult {
@@ -11,7 +12,11 @@ export interface ToolResult {
 }
 
 export const text = (body: string): ToolResult => ({
-  content: [{ type: 'text', text: body }],
+  content: [{ type: 'text', text: isAcademicProfile()
+    ? body.replace(/(https?:\/\/)[^\/\s<>?#]+@/gi, '$1')
+      .replace(/(?:https?:\/\/[^\s<>?#]+|\/(?:bbcswebdav|learn\/api|ultra)\/[^\s<>?#]*)[?#][^\s<>]*/gi,
+      (link) => link.split(/[?#]/, 1)[0] ?? '')
+    : body }],
 });
 
 /**
@@ -19,7 +24,7 @@ export const text = (body: string): ToolResult => ({
  * rather than a protocol-level error.
  *
  * A thrown MCP error tells the model only that something broke. A returned
- * error with a hint ("run `blackboard-mcp auth login`") lets it either recover
+ * error with a hint ("run `blackboard-mcp-community auth login`") lets it either recover
  * or tell the user exactly what to do, which is the difference between a dead
  * end and a working session.
  */
@@ -35,8 +40,8 @@ export function guard<A>(
       return result;
     } catch (err) {
       const be = toBlackboardError(err);
-      log.warn(`${name} failed: ${be.code}`, be.message);
-      return { content: [{ type: 'text', text: be.describe() }], isError: true };
+      log.warn(`${name} failed: ${be.code}`, isAcademicProfile() ? undefined : be.message);
+      return { ...text(be.describe()), isError: true };
     }
   };
 }

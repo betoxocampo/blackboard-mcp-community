@@ -22,6 +22,10 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+export function isAcademicProfile(): boolean {
+  return process.env.BLACKBOARD_MCP_PROFILE !== 'standard';
+}
+
 /** Env overrides win over the config file, so CI and per-client setups stay declarative. */
 function envOverrides(): Partial<Config> {
   const out: Record<string, unknown> = {};
@@ -63,12 +67,12 @@ export function loadConfigOrNull(): Config | null {
   const raw = existsSync(file)
     ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
     : {};
-  const merged = { ...raw, ...envOverrides() };
+  const merged = { ...raw, ...envOverrides(), ...(isAcademicProfile() ? { allowWrites: process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS === '1' } : {}) };
   if (!merged.baseUrl) return null;
   const parsed = ConfigSchema.safeParse(merged);
   if (!parsed.success) {
     throw new BlackboardError('NOT_CONFIGURED', `Invalid config at ${file}`, {
-      hint: 'Delete the file and re-run `blackboard-mcp auth login`.',
+      hint: 'Delete the file and re-run `blackboard-mcp-community auth login`.',
       detail: parsed.error.flatten(),
     });
   }

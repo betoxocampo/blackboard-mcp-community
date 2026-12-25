@@ -13,11 +13,14 @@ process.env.BLACKBOARD_MCP_HOME = home;
 process.env.PATH = join(home, 'empty-bin');
 
 const { refreshSession, idpSignInRequired } = await import('../dist/auth/saml.js');
-const { Session } = await import('../dist/auth/session.js');
+const { Session, logout } = await import('../dist/auth/session.js');
 const { HttpClient } = await import('../dist/client/http.js');
+const { BlackboardClient } = await import('../dist/client/index.js');
 
 const BB = 'https://bb.example.edu';
 const IDP = 'login.idp.example';
+const selfPath = '/learn/api/v1/users/me';
+const account = '_1_1';
 
 after(() => rmSync(home, { recursive: true, force: true }));
 
@@ -31,6 +34,7 @@ async function makeSession(
     capturedAt?: Date;
     xsrf?: string;
     extraCookieHost?: string;
+    userId?: string;
   } = {},
 ): Promise<InstanceType<typeof Session>> {
   const xsrf = opts.xsrf ?? 'OLD';
@@ -51,12 +55,12 @@ async function makeSession(
     xsrf,
     'test-agent',
     opts.capturedAt ?? new Date('2026-01-01T00:00:00Z'),
-    undefined,
+    { id: opts.userId ?? account },
     opts.pinIdp === false ? [] : [IDP],
   );
 }
 
-type Route = (url: URL, init: RequestInit | undefined) => Response;
+type Route = (url: URL, init: RequestInit | undefined) => Response | Promise<Response>;
 const realFetch = globalThis.fetch;
 let calls: string[] = [];
 
@@ -83,6 +87,7 @@ const page = (html: string, cookies: string[] = []): Response => {
 const SIGN_IN_PAGE = `<html><script>//<![CDATA[
 $Config={"sErrorCode":"50058","pgid":"ConvergedSignIn","hpgid":1104};
 //]]></script></html>`;
+const RENEWED_COOKIE = 'BbRouter=expires:2,id:2,xsrf:NEW; Path=/; Secure';
 
 beforeEach(() => {
   rmSync(home, { recursive: true, force: true });
@@ -119,16 +124,19 @@ describe('refreshSession and identity-provider cookies', () => {
     // visits the provider. Pruning "hosts outside the chain" then deleted every
     // provider cookie, so the *next* expiry had nothing to renew with.
     const session = await makeSession();
-    stubFetch((url) =>
-      url.pathname === '/ultra'
-        ? page('<html>ultra</html>', ['BbRouter=expires:2,id:2,xsrf:NEW; Path=/; Secure'])
-        : new Response('unexpected', { status: 500 }),
-    );
+    stubFetch((url, init) => {
+      if (url.pathname === '/ultra') return page('<html>ultra</html>', [RENEWED_COOKIE]);
+      if (url.pathname === selfPath) {
+        assert.match(new Headers(init?.headers).get('cookie') ?? '', /xsrf:NEW/);
+        return Response.json({ id: account });
+      }
+      return new Response('unexpected', { status: 500 });
+    });
 
     const result = await refreshSession(session);
 
     assert.equal(result.ok, true);
-    assert.deepEqual(calls, ['GET bb.example.edu/ultra'], 'must not leave Blackboard');
+    assert.deepEqual(calls, ['GET bb.example.edu/ultra', `GET bb.example.edu${selfPath}`], 'must not leave Blackboard');
     assert.equal(
       (await session.jar.getCookies(`https://${IDP}/`)).length,
       1,
@@ -157,8 +165,9 @@ describe('refreshSession and identity-provider cookies', () => {
         );
       }
       if (url.pathname === '/auth-saml/saml/SSO' && init?.method === 'POST') {
-        return redirect('/ultra', ['BbRouter=expires:2,id:2,xsrf:NEW; Path=/; Secure']);
+        return redirect('/ultra', [RENEWED_COOKIE]);
       }
+      if (url.pathname === selfPath) return Response.json({ id: account });
       return new Response('unexpected', { status: 500 });
     });
 
@@ -166,6 +175,8 @@ describe('refreshSession and identity-provider cookies', () => {
 
     assert.equal(result.ok, true);
     assert.equal(session.xsrfToken, 'NEW');
+    assert.equal(session.lastVerifiedRenewalAt, session.capturedAt.toISOString());
+    assert.equal((await Session.load()).lastVerifiedRenewalAt, session.lastVerifiedRenewalAt);
     assert.deepEqual(session.idpHosts, [IDP]);
     const idp = await session.jar.getCookies(`https://${IDP}/`);
     assert.equal(idp[0]?.value, 'rotated', 'the provider rotated its cookie; keep the new one');
@@ -207,9 +218,116 @@ describe('refreshSession and identity-provider cookies', () => {
     const routerAfter = (await session.jar.getCookies(BB)).find((c) => c.key === 'BbRouter')?.value;
     assert.equal(routerAfter, routerBefore, 'a failed renewal must not disturb the session');
   });
+
+  test('keeps the existing disk and memory session if the renewed cookie belongs to another account', async () => {
+    const session = await makeSession();
+    await session.persist();
+    stubFetch((url, init) => {
+      const cookie = new Headers(init?.headers).get('cookie') ?? '';
+      if (url.pathname === '/ultra') {
+        assert.doesNotMatch(cookie, /BbRouter/);
+        return page('<html>ultra</html>', [RENEWED_COOKIE]);
+      }
+      assert.equal(url.pathname, selfPath);
+      assert.match(cookie, /xsrf:NEW/);
+      return Response.json({ id: '_different_1' });
+    });
+
+    const result = await refreshSession(session, { force: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.needsInteractiveLogin, true);
+    assert.match(result.reason ?? '', /different account/);
+    assert.equal(session.xsrfToken, 'OLD');
+    assert.equal(session.lastVerifiedRenewalAt, null);
+    const onDisk = await Session.load();
+    assert.equal(onDisk.xsrfToken, 'OLD');
+    assert.equal(onDisk.user?.id, account);
+    assert.equal(onDisk.lastVerifiedRenewalAt, null);
+  });
+
+  test('keeps a cookie candidate out of storage when the identity check returns an error', async () => {
+    const session = await makeSession();
+    await session.persist();
+    stubFetch((url) => url.pathname === '/ultra'
+      ? page('<html>ultra</html>', [RENEWED_COOKIE])
+      : new Response('Unauthorized', { status: 401 }));
+    const result = await refreshSession(session, { force: true });
+    assert.equal(result.ok, false);
+    assert.equal(session.lastVerifiedRenewalAt, null);
+    assert.equal((await Session.load()).xsrfToken, 'OLD');
+  });
+
+  test('Academic requires an existing verified account before starting silent renewal', async (t) => {
+    const previous = process.env.BLACKBOARD_MCP_PROFILE;
+    process.env.BLACKBOARD_MCP_PROFILE = 'academic';
+    t.after(() => {
+      if (previous === undefined) delete process.env.BLACKBOARD_MCP_PROFILE;
+      else process.env.BLACKBOARD_MCP_PROFILE = previous;
+    });
+    const session = await makeSession();
+    session.user = undefined;
+    stubFetch(() => { throw new Error('Unexpected network request'); });
+
+    const result = await refreshSession(session, { force: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.needsInteractiveLogin, true);
+    assert.match(result.reason ?? '', /account must be verified/);
+    assert.deepEqual(calls, []);
+  });
 });
 
 describe('stored session sharing between processes', () => {
+  test('logout invalidates a running client and prevents stale cookies from being written back', async () => {
+    await (await makeSession()).persist();
+    const running = await Session.load();
+    const http = new HttpClient(running, {
+      baseUrl: BB, allowWrites: false, pageSize: 10, maxDownloadBytes: 1024, extraHosts: [],
+    });
+    stubFetch(() => Response.json({}));
+    await logout(true);
+    await assert.rejects(http.json({ path: selfPath }), { code: 'NOT_AUTHENTICATED' });
+    await assert.rejects(refreshSession(running), { code: 'NOT_AUTHENTICATED' });
+    await assert.rejects(running.persist(), { code: 'NOT_AUTHENTICATED' });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await running.cookieNames(), []);
+    assert.equal(running.xsrfToken, undefined);
+    assert.deepEqual(readdirSync(home), []);
+  });
+
+  test('a stale server cannot read or replace another campus login', async () => {
+    await (await makeSession()).persist();
+    const stale = await Session.load();
+    const other = await Session.fromCookieHeader('https://other.example.invalid', 'JSESSIONID=fixture');
+    await other.persist();
+    await assert.rejects(stale.cookieHeader(BB), { code: 'NOT_AUTHENTICATED' });
+    await assert.rejects(stale.persist(), { code: 'NOT_AUTHENTICATED' });
+    assert.equal((await Session.load()).baseUrl, other.baseUrl);
+  });
+
+  test('parallel responses persist the same session without invalidating each other', { timeout: 5000 }, async () => {
+    const session = await makeSession();
+    await session.persist();
+    const running = await Session.load();
+    const http = new HttpClient(running, {
+      baseUrl: BB, allowWrites: false, pageSize: 10, maxDownloadBytes: 1024, extraHosts: [],
+    });
+    // The client staggers request starts. Hold the first response until both
+    // requests are in flight so their cookie updates overlap deterministically.
+    let release!: () => void;
+    const bothStarted = new Promise<void>((resolve) => { release = resolve; });
+    stubFetch(async (url) => {
+      if (calls.length === 2) release();
+      await bothStarted;
+      return Response.json({}, {
+        headers: { 'set-cookie': url.pathname === '/one' ? 'first=1; Path=/' : 'second=2; Path=/' },
+      });
+    });
+    await Promise.all([http.json({ path: '/one' }), http.json({ path: '/two' })]);
+    const names = await (await Session.load()).cookieNames();
+    assert.ok(names.includes('first') && names.includes('second'));
+    assert.equal(await running.adoptIfNewer(), false);
+  });
+
   test('a long-running process adopts a newer sign-in', async () => {
     const server = await makeSession({ xsrf: 'OLD', capturedAt: new Date('2026-01-01T00:00:00Z') });
     await server.persist();
@@ -247,6 +365,16 @@ describe('stored session sharing between processes', () => {
     const files = readdirSync(home);
     assert.ok(files.includes('session.enc'));
     assert.deepEqual(files.filter((f) => f.endsWith('.tmp')), []);
+  });
+
+  test('a running server refuses to adopt a newer sign-in for another account', async () => {
+    await (await makeSession()).persist();
+    const running = await Session.load();
+    await sleep(20);
+    await (await makeSession({ userId: '_different_1', xsrf: 'OTHER', capturedAt: new Date('2026-02-01') })).persist();
+    await assert.rejects(() => running.adoptIfNewer(), { code: 'NOT_AUTHENTICATED' });
+    assert.equal(running.user?.id, account);
+    assert.equal(running.xsrfToken, 'OLD');
   });
 });
 
@@ -311,5 +439,52 @@ describe('HttpClient renewal resilience', () => {
 
     assert.equal(await http.tryRefresh(), true, 'no restart needed, no waiting out the cooldown');
     assert.equal(session.xsrfToken, 'FRESH');
+  });
+
+  test('renews for a proven login page in a JSON read and retries the original query once', async () => {
+    const session = await makeSession();
+    const http = new HttpClient(session, config);
+    const path = '/learn/api/v1/courses/_10_1';
+    stubFetch((url, init) => {
+      if (url.pathname === '/ultra') return page('<html>ultra</html>', [RENEWED_COOKIE]);
+      if (url.pathname === selfPath) return Response.json({ id: account });
+      assert.equal(url.pathname, path);
+      const cookie = new Headers(init?.headers).get('cookie') ?? '';
+      return cookie.includes('xsrf:NEW')
+        ? Response.json({ id: '_10_1' })
+        : page('<html><form action="/webapps/login"><input type="password"></form></html>');
+    });
+
+    assert.deepEqual(await http.json({ path, retries: 0 }), { id: '_10_1' });
+    assert.deepEqual(calls, [path, '/ultra', selfPath, path].map((part) => `GET bb.example.edu${part}`));
+    assert.ok(http.healthSnapshot().lastVerifiedRenewalAt);
+    assert.ok(http.healthSnapshot().lastSuccessfulQueryAt);
+  });
+
+  test('treats generic HTML as an upstream failure and skips renewal during an outage', async () => {
+    const http = new HttpClient(await makeSession(), config);
+    const client = new BlackboardClient(http, config);
+    const ttlPath = '/learn/api/v1/utilities/timeUntilBbSessionInactive';
+    stubFetch(() => page('<html><h1>Maintenance</h1></html>'));
+    await assert.rejects(() => client.sessionSecondsRemaining(), { code: 'UPSTREAM' });
+    assert.deepEqual(calls, [`GET bb.example.edu${ttlPath}`]);
+
+    stubFetch(() => {
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('offline'), { code: 'ENETUNREACH' }) });
+    });
+    const stop = client.startSessionKeeper({ intervalMs: 60_000 });
+    try {
+      for (let attempt = 0; attempt < 30 && http.healthSnapshot().recentErrors.at(-1)?.code !== 'NETWORK'; attempt += 1) {
+        await sleep(20);
+      }
+      assert.equal(http.healthSnapshot().recentErrors.at(-1)?.code, 'NETWORK');
+      assert.deepEqual(calls, [`GET bb.example.edu${ttlPath}`], 'the keeper must not start SSO during a network outage');
+    } finally {
+      stop();
+    }
+
+    stubFetch(() => Response.json({ timeBeforeTimeout: 60_000 }));
+    assert.equal(await client.sessionSecondsRemaining(), 60);
+    assert.equal(http.healthSnapshot().interactiveLoginRequired, false);
   });
 });

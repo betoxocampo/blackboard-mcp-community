@@ -353,6 +353,8 @@ export interface BbGrade {
 
 /** File submitted with an attempt. */
 export interface BbAttemptFile {
+  fileLocation?: string;
+  hasErrors?: boolean;
   id?: string;
   fileName?: string;
   mimeType?: string;
@@ -476,6 +478,8 @@ export interface BbConversation {
   title?: string;
   createdDate?: string;
   modifiedDate?: string;
+  updatedDate?: string;
+  totalCount?: number;
   messageCount?: number;
   unreadCount?: number;
   lastMessagePreview?: string;
@@ -486,8 +490,19 @@ export interface BbConversationMessage {
   conversationId?: string;
   body?: BbText;
   authorId?: string;
+  senderId?: string;
+  subject?: string;
   createdDate?: string;
+  postDate?: string;
   isRead?: boolean;
+  attachments?: Array<{
+    id?: string;
+    fileName?: string;
+    name?: string;
+    mimeType?: string;
+    size?: number;
+    fileSize?: number;
+  }>;
 }
 
 export interface BbForumMessage {

@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, rmSync, renameSync, statSync } from 'node:fs';
 import { sessionPath, stateDir, ensureDir } from '../lib/paths.js';
 import { resolveKey, deleteKey } from '../lib/keyring.js';
-import { BlackboardError } from '../lib/errors.js';
+import { BlackboardError, notAuthenticated } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
 
 /**
@@ -12,7 +12,7 @@ import { log } from '../lib/logger.js';
 const IV_LEN = 12;
 const TAG_LEN = 16;
 
-export async function writeSecret(payload: unknown): Promise<void> {
+export async function writeSecret(payload: unknown, expected?: string): Promise<string> {
   const key = await resolveKey();
   const iv = randomBytes(IV_LEN);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
@@ -25,17 +25,31 @@ export async function writeSecret(payload: unknown): Promise<void> {
   // half-written file that fails to decrypt.
   const file = sessionPath();
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, envelope, { mode: 0o600 });
-  renameSync(tmp, file);
-  log.debug('Session written', { bytes: envelope.length });
+  writeFileSync(tmp, envelope, { mode: 0o600, flag: 'wx' });
+  try {
+    const revision = fileRevision(tmp);
+    // Key lookup is asynchronous. Never publish a response over a logout or
+    // another login that happened while we were preparing it.
+    if (expected !== undefined && expected !== storedRevision()) throw notAuthenticated();
+    renameSync(tmp, file);
+    log.debug('Session written', { bytes: envelope.length });
+    return revision;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
-/** Last-modified time of the stored session, or 0 when there is none. */
-export function storedMtimeMs(): number {
+function fileRevision(file: string): string {
+  const st = statSync(file, { bigint: true });
+  return `${st.dev}:${st.ino}:${st.mtimeNs}`;
+}
+
+export function storedRevision(): string | null {
   try {
-    return statSync(sessionPath()).mtimeMs;
-  } catch {
-    return 0;
+    return fileRevision(sessionPath());
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
   }
 }
 
@@ -45,7 +59,7 @@ export async function readSecret<T>(): Promise<T | null> {
   const envelope = readFileSync(file);
   if (envelope.length < IV_LEN + TAG_LEN) {
     throw new BlackboardError('INTERNAL', 'Stored session file is truncated.', {
-      hint: 'Run `blackboard-mcp auth logout --purge` then sign in again.',
+      hint: 'Run `blackboard-mcp-community auth logout --purge` then sign in again.',
     });
   }
   const key = await resolveKey();
@@ -61,7 +75,7 @@ export async function readSecret<T>(): Promise<T | null> {
     // Wrong key almost always means the keychain entry was removed or the
     // state dir was copied between machines.
     throw new BlackboardError('NOT_AUTHENTICATED', 'Could not decrypt the stored session.', {
-      hint: 'The encryption key no longer matches. Run `blackboard-mcp auth logout --purge`, then `blackboard-mcp auth login`.',
+      hint: 'The encryption key no longer matches. Run `blackboard-mcp-community auth logout --purge`, then `blackboard-mcp-community auth login`.',
       cause,
     });
   }

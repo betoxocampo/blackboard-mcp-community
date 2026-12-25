@@ -1,7 +1,7 @@
 /**
  * Library entry point.
  *
- * Importing `blackboard-mcp` gives you the client and server pieces directly,
+ * Importing `blackboard-mcp-community` gives you the client and server pieces directly,
  * so the package is usable as a Blackboard SDK without going through MCP.
  */
 export { BlackboardClient, displayName, courseLabel, isContainer, fileDetailOf } from './client/index.js';

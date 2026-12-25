@@ -48,20 +48,20 @@ function parseArgs(argv: string[]): Flags {
   return flags;
 }
 
-const HELP = `blackboard-mcp v${SERVER_VERSION}. Blackboard Learn over MCP
+const HELP = `blackboard-mcp-community v${SERVER_VERSION}. Blackboard Learn over MCP
 
 USAGE
-  blackboard-mcp [serve]                Run the MCP server on stdio (default)
-  blackboard-mcp auth login             Sign in (imports from your browser automatically)
-  blackboard-mcp auth status            Show session and connectivity status
-  blackboard-mcp auth browsers          List browser profiles and Blackboard sessions found
-  blackboard-mcp auth refresh           Renew the session now, without signing in
-  blackboard-mcp auth logout [--purge]  Forget the session (--purge also drops the key)
-  blackboard-mcp har import <file.har>  Learn this tenant's endpoints from a recording
-  blackboard-mcp doctor                 Diagnose configuration and connectivity
-  blackboard-mcp install [client]       Register with an MCP client
-  blackboard-mcp courses                List your courses (quick check)
-  blackboard-mcp endpoints [filter]     Show the endpoint map
+  blackboard-mcp-community [serve]                Run the MCP server on stdio (default)
+  blackboard-mcp-community auth login             Sign in (imports from your browser automatically)
+  blackboard-mcp-community auth status            Show session and connectivity status
+  blackboard-mcp-community auth browsers          List browser profiles and Blackboard sessions found
+  blackboard-mcp-community auth refresh           Renew the session now, without signing in
+  blackboard-mcp-community auth logout [--purge]  Forget the session (--purge also drops the key)
+  blackboard-mcp-community har import <file.har>  Learn this tenant's endpoints from a recording
+  blackboard-mcp-community doctor                 Diagnose configuration and connectivity
+  blackboard-mcp-community install [client]       Register with an MCP client
+  blackboard-mcp-community courses                List your courses (quick check)
+  blackboard-mcp-community endpoints [filter]     Show the endpoint map
 
 AUTH LOGIN
   By default this reads the session straight out of your signed-in browser -
@@ -81,11 +81,10 @@ HAR IMPORT
   --verbose            List every unmapped endpoint found
 
 INSTALL
-  blackboard-mcp install               Show snippets for every known client
-  blackboard-mcp install cursor --write   Merge into Cursor's config
+  blackboard-mcp-community install               Show snippets for every known client
+  blackboard-mcp-community install cursor --write   Merge into Cursor's config
   --write              Actually edit the client's config file
-  --local              Point at this checkout's dist/cli.js instead of npx
-  --allow-writes       Include BLACKBOARD_MCP_ALLOW_WRITES=1 in the entry
+  --allow-writes       Enable academic actions in the entry
 
   Clients: ${Object.keys(CLIENTS).join(', ')}
 
@@ -96,11 +95,12 @@ GLOBAL
 ENVIRONMENT
   BLACKBOARD_URL                    Instance origin (overrides stored config)
   BLACKBOARD_COOKIE                 Session cookie for non-interactive login
-  BLACKBOARD_MCP_ALLOW_WRITES=1     Permit write operations (off by default)
+  BLACKBOARD_MCP_ACADEMIC_ACTIONS=1 Enable academic actions (off by default)
   BLACKBOARD_MCP_DOWNLOAD_DIR       Where downloaded files go
   BLACKBOARD_MCP_MAX_DOWNLOAD_BYTES Per-file download ceiling
   BLACKBOARD_MCP_LOG_LEVEL          Same as --log-level
-  BLACKBOARD_MCP_HOME               State directory (default ~/.blackboard-mcp)
+  BLACKBOARD_MCP_HOME               State directory (default ~/.blackboard-mcp-community)
+  BLACKBOARD_MCP_PROFILE=standard   Opt into the broader catalog (default: academic)
 `;
 
 async function main(): Promise<number> {
@@ -131,7 +131,7 @@ async function main(): Promise<number> {
 
     case 'har':
       if (sub !== 'import') {
-        out('Usage: blackboard-mcp har import <file.har>');
+        out('Usage: blackboard-mcp-community har import <file.har>');
         return 2;
       }
       return harImportCommand(rest[0], flags);
@@ -185,11 +185,11 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
       } else {
         out('Auto-refresh: unavailable. This session has no identity-provider cookies,');
         out('              so it will need a manual sign-in when it expires in a few');
-        out('              hours. Run `blackboard-mcp auth login` without --paste to');
+        out('              hours. Run `blackboard-mcp-community auth login` without --paste to');
         out('              enable automatic renewal.');
       }
       out('');
-      out('Next: `blackboard-mcp install` to register with your MCP client.');
+      out('Next: `blackboard-mcp-community install` to register with your MCP client.');
       return 0;
     }
 
@@ -197,7 +197,7 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
       const config = loadConfigOrNull();
       const session = await Session.tryLoad();
       if (!config || !session) {
-        out('Not signed in. Run `blackboard-mcp auth login`.');
+        out('Not signed in. Run `blackboard-mcp-community auth login`.');
         return 1;
       }
       out(`Instance:  ${session.baseUrl}`);
@@ -243,14 +243,14 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         out(`  ${f.hasBbRouter ? 'session ' : 'partial '} ${f.host.padEnd(30)} ${f.profile.label}`);
       }
       out('');
-      out('Run `blackboard-mcp auth login` to import the best match automatically.');
+      out('Run `blackboard-mcp-community auth login` to import the best match automatically.');
       return 0;
     }
 
     case 'refresh': {
       const session = await Session.tryLoad();
       if (!session) {
-        out('Not signed in. Run `blackboard-mcp auth login`.');
+        out('Not signed in. Run `blackboard-mcp-community auth login`.');
         return 1;
       }
       out(`Replaying the SSO chain for ${session.baseUrl}...`);
@@ -266,11 +266,11 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
       if (result.needsInteractiveLogin) {
         out('');
         out('Your identity provider wants a real sign-in. Open Blackboard in your');
-        out('browser, sign in, then run `blackboard-mcp auth login` again.');
+        out('browser, sign in, then run `blackboard-mcp-community auth login` again.');
       } else if (session.idpHosts.length === 0) {
         out('');
         out('This session has no identity-provider cookies, so it cannot be renewed');
-        out('silently. Re-run `blackboard-mcp auth login` (without --paste) to import');
+        out('silently. Re-run `blackboard-mcp-community auth login` (without --paste) to import');
         out('them from your browser.');
       }
       return 1;
@@ -283,7 +283,7 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
     }
 
     default:
-      out('Usage: blackboard-mcp auth <login|status|browsers|refresh|logout>');
+      out('Usage: blackboard-mcp-community auth <login|status|browsers|refresh|logout>');
       return 2;
   }
 }
@@ -296,12 +296,12 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
 async function autoRefreshSummary(session: Session): Promise<string> {
   if (session.idpHosts.length === 0) return 'unavailable (no identity-provider cookies)';
   if (await session.canAutoRefresh()) return `enabled via ${session.idpHosts.join(', ')}`;
-  return `UNAVAILABLE. No cookies stored for ${session.idpHosts.join(', ')}; run \`blackboard-mcp auth login\``;
+  return `UNAVAILABLE. No cookies stored for ${session.idpHosts.join(', ')}; run \`blackboard-mcp-community auth login\``;
 }
 
 async function harImportCommand(file: string | undefined, flags: Flags): Promise<number> {
   if (!file) {
-    out('Usage: blackboard-mcp har import <file.har> [--url <origin>] [--no-session]');
+    out('Usage: blackboard-mcp-community har import <file.har> [--url <origin>] [--no-session]');
     return 2;
   }
 
@@ -347,7 +347,7 @@ async function harImportCommand(file: string | undefined, flags: Flags): Promise
   out(
     result.sessionCaptured
       ? 'A session was recovered from the HAR. You are signed in.'
-      : 'No usable cookies in the HAR (current Chrome strips them). Run `blackboard-mcp auth login` to sign in.',
+      : 'No usable cookies in the HAR (current Chrome strips them). Run `blackboard-mcp-community auth login` to sign in.',
   );
   return 0;
 }
@@ -362,7 +362,7 @@ async function doctorCommand(): Promise<number> {
   const warn = (label: string, detail = '') => out(`  WARN  ${label}${detail ? `. ${detail}` : ''}`);
 
   out('');
-  out(`blackboard-mcp v${SERVER_VERSION} diagnostics`);
+  out(`blackboard-mcp-community v${SERVER_VERSION} diagnostics`);
   out('');
   out('Environment');
   ok('node', process.version);
@@ -373,7 +373,7 @@ async function doctorCommand(): Promise<number> {
   out('Configuration');
   const config = loadConfigOrNull();
   if (!config) {
-    bad('config', 'no instance configured. Run `blackboard-mcp auth login`');
+    bad('config', 'no instance configured. Run `blackboard-mcp-community auth login`');
   } else {
     ok('instance', config.baseUrl);
     ok('page size', String(config.pageSize));
@@ -399,14 +399,14 @@ async function doctorCommand(): Promise<number> {
   out('Session');
   const session = await Session.tryLoad();
   if (!session) {
-    bad('session', 'none stored. Run `blackboard-mcp auth login`');
+    bad('session', 'none stored. Run `blackboard-mcp-community auth login`');
   } else {
     ok('captured', `${session.capturedAt.toISOString()} (${session.ageHours.toFixed(1)}h ago)`);
     ok('cookies', (await session.cookieNames()).join(', '));
     if (!session.xsrfToken) warn('xsrf token', 'absent: write operations will likely fail');
     else ok('xsrf token', 'present');
     if (await session.canAutoRefresh()) ok('auto-refresh', `via ${session.idpHosts.join(', ')}`);
-    else warn('auto-refresh', 'unavailable: the session will expire in a few hours. Run `blackboard-mcp auth login`');
+    else warn('auto-refresh', 'unavailable: the session will expire in a few hours. Run `blackboard-mcp-community auth login`');
     if (config && session.baseUrl !== config.baseUrl) {
       bad('instance match', `session is for ${session.baseUrl}, config says ${config.baseUrl}`);
     }
@@ -475,7 +475,6 @@ function endpointsCommand(filter: string | undefined): number {
 function installCommand(clientArg: string | undefined, flags: Flags): number {
   const opts = {
     write: flags.write === true,
-    local: flags.local === true,
     allowWrites: flags.allowWrites === true,
   };
 
@@ -501,7 +500,7 @@ function installCommand(clientArg: string | undefined, flags: Flags): number {
   if (!clientArg) {
     out('');
     out('Pass a client name and --write to apply automatically, e.g.:');
-    out('  blackboard-mcp install cursor --write');
+    out('  blackboard-mcp-community install cursor --write');
   }
   out('');
   return 0;

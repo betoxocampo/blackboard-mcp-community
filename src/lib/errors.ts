@@ -46,17 +46,17 @@ export class BlackboardError extends Error {
 
 export const notConfigured = (): BlackboardError =>
   new BlackboardError('NOT_CONFIGURED', 'No Blackboard instance configured.', {
-    hint: 'Run `blackboard-mcp auth login` (or `blackboard-mcp har import <file.har>`) to set your instance URL and capture a session.',
+    hint: 'Run `blackboard-mcp-community auth login` (or `blackboard-mcp-community har import <file.har>`) to set your instance URL and capture a session.',
   });
 
 export const notAuthenticated = (): BlackboardError =>
   new BlackboardError('NOT_AUTHENTICATED', 'No stored Blackboard session.', {
-    hint: 'Run `blackboard-mcp auth login` to sign in and store a session.',
+    hint: 'Run `blackboard-mcp-community auth login` to sign in and store a session.',
   });
 
 export const sessionExpired = (): BlackboardError =>
   new BlackboardError('SESSION_EXPIRED', 'Your Blackboard session is no longer valid.', {
-    hint: 'Run `blackboard-mcp auth login` again to refresh it. Blackboard sessions typically expire after a few hours of inactivity.',
+    hint: 'Run `blackboard-mcp-community auth login` again to refresh it. Blackboard sessions typically expire after a few hours of inactivity.',
   });
 
 /** Normalises anything thrown into a BlackboardError. */
@@ -64,7 +64,7 @@ export function toBlackboardError(err: unknown): BlackboardError {
   if (err instanceof BlackboardError) return err;
   if (err instanceof Error) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOTFOUND' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT') {
+    if (code && ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT'].includes(code)) {
       return new BlackboardError('NETWORK', err.message, {
         hint: 'Check your network connection and that the Blackboard host is reachable.',
         cause: err,

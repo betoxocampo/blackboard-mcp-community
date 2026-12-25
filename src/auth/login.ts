@@ -143,7 +143,7 @@ export async function loginFromBrowser(
   const profiles = discoverProfiles();
   if (profiles.length === 0) {
     throw new BlackboardError('NOT_FOUND', 'No browser profiles found on this machine.', {
-      hint: 'Sign in to Blackboard in Chrome, Edge, Brave or Firefox first, then retry. Or use `blackboard-mcp auth login --paste`.',
+      hint: 'Sign in to Blackboard in Chrome, Edge, Brave or Firefox first, then retry. Or use `blackboard-mcp-community auth login --paste`.',
     });
   }
 
@@ -267,7 +267,7 @@ export async function loginFromBrowser(
   }
 
   throw new BlackboardError('NOT_AUTHENTICATED', 'Found Blackboard cookies but none produced a working session.', {
-    hint: `Tried:\n  ${failures.join('\n  ')}\n\nOpen Blackboard in your browser, confirm you are signed in, then retry. Or use \`blackboard-mcp auth login --paste\`.`,
+    hint: `Tried:\n  ${failures.join('\n  ')}\n\nOpen Blackboard in your browser, confirm you are signed in, then retry. Or use \`blackboard-mcp-community auth login --paste\`.`,
   });
 }
 
