@@ -1,6 +1,6 @@
 import { Session } from '../auth/session.js';
 import { refreshSession } from '../auth/saml.js';
-import type { Config } from '../config.js';
+import { isAcademicProfile, type Config } from '../config.js';
 import { BlackboardError, sessionExpired, toBlackboardError } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
 
@@ -52,6 +52,20 @@ const LOGIN_PATH_MARKERS = [
   '/oidcAuth',
 ];
 
+function requestError(error: unknown): BlackboardError {
+  const cause = error instanceof Error ? error.cause : undefined;
+  const networkError = toBlackboardError(cause);
+  if (networkError.code === 'NETWORK') return networkError;
+  const code = cause instanceof Error ? (cause as NodeJS.ErrnoException).code : undefined;
+  if (code?.startsWith('UND_ERR_') && /SOCKET|TIMEOUT/.test(code)) {
+    return new BlackboardError('NETWORK', 'The Blackboard connection was interrupted.', { cause: error });
+  }
+  if (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)) {
+    return new BlackboardError('NETWORK', 'The Blackboard request was interrupted or timed out.', { cause: error });
+  }
+  return toBlackboardError(error);
+}
+
 export class HttpClient {
   /** Serialises requests lightly so we never hammer the tenant. */
   private inFlight = 0;
@@ -71,11 +85,37 @@ export class HttpClient {
   private refreshFailures = 0;
   /** Earliest time another renewal may be attempted. */
   private nextRefreshAt = 0;
+  private interactiveLoginRequired = false;
+  private lastSuccessfulQueryAt: string | null = null;
+  private readonly recentErrors: Array<{ code: string; at: string }> = [];
 
   constructor(
     readonly session: Session,
     readonly config: Config,
   ) {}
+
+  healthSnapshot() {
+    return {
+      lastSuccessfulQueryAt: this.lastSuccessfulQueryAt,
+      lastVerifiedRenewalAt: this.session.lastVerifiedRenewalAt,
+      interactiveLoginRequired: this.interactiveLoginRequired,
+      recentErrors: [...this.recentErrors],
+    };
+  }
+
+  async adoptStoredSession(): Promise<boolean> {
+    if (!await this.session.adoptIfNewer()) return false;
+    this.interactiveLoginRequired = false;
+    this.refreshFailures = 0;
+    this.nextRefreshAt = 0;
+    return true;
+  }
+
+  private observeError(error: BlackboardError): BlackboardError {
+    this.recentErrors.push({ code: error.code, at: new Date().toISOString() });
+    if (this.recentErrors.length > 8) this.recentErrors.shift();
+    return error;
+  }
 
   /**
    * Renews the session silently.
@@ -103,15 +143,11 @@ export class HttpClient {
 
   private async renew(): Promise<boolean> {
     // A fresh `auth login` (or a sibling process's renewal) already fixed it.
-    if (await this.session.adoptIfNewer()) {
-      this.refreshFailures = 0;
-      this.nextRefreshAt = 0;
-      return true;
-    }
+    if (await this.adoptStoredSession()) return true;
 
-    if (Date.now() < this.nextRefreshAt) return false;
+    if (this.interactiveLoginRequired || Date.now() < this.nextRefreshAt) return false;
 
-    const result = await refreshSession(this.session);
+    const result = await refreshSession(this.session, { force: true });
     if (result.ok) {
       this.refreshFailures = 0;
       this.nextRefreshAt = 0;
@@ -119,14 +155,10 @@ export class HttpClient {
     }
 
     this.refreshFailures += 1;
+    this.interactiveLoginRequired = result.needsInteractiveLogin === true;
     log.warn(`Silent session renewal failed: ${result.reason ?? 'unknown'}`);
-    // A provider demanding credentials will keep demanding them, so there is no
-    // point re-walking its chain every few seconds. Wait a couple of minutes
-    // (the stored-session check above still catches a re-login immediately).
-    // Anything else is probably transient: back off 30s, 1m, 2m ... capped.
-    const delay = result.needsInteractiveLogin
-      ? 2 * 60_000
-      : Math.min(30_000 * 2 ** (this.refreshFailures - 1), 10 * 60_000);
+    // Explicit interactive sign-in stays blocked until a new session is adopted.
+    const delay = Math.min(30_000 * 2 ** (this.refreshFailures - 1), 10 * 60_000);
     this.nextRefreshAt = Date.now() + delay;
     return false;
   }
@@ -134,6 +166,7 @@ export class HttpClient {
   private allowedHost(host: string): boolean {
     const base = new URL(this.session.baseUrl).hostname;
     if (host === base) return true;
+    if (isAcademicProfile()) return this.config.extraHosts.includes(host);
     // SaaS tenants serve attachments from sibling hosts and CloudFront.
     if (host.endsWith('.blackboard.com')) return true;
     if (host.endsWith('.bbcdn.io')) return true;
@@ -145,6 +178,9 @@ export class HttpClient {
     const url = /^https?:\/\//i.test(path)
       ? new URL(path)
       : new URL(path.startsWith('/') ? path : `/${path}`, this.session.baseUrl);
+    if (isAcademicProfile() && (url.protocol !== 'https:' || url.username || url.password)) {
+      throw new BlackboardError('BAD_INPUT', 'The requested URL must use HTTPS without embedded credentials.');
+    }
     if (!this.allowedHost(url.hostname)) {
       throw new BlackboardError('BAD_INPUT', `Refusing to send session cookies to ${url.hostname}.`, {
         hint: `Only ${new URL(this.session.baseUrl).hostname} and known Blackboard file hosts are allowed. Add the host to "extraHosts" in your config if it is legitimate.`,
@@ -172,40 +208,52 @@ export class HttpClient {
     }
   }
 
-  async request(opts: RequestOptions): Promise<RawResponse> {
+  request(opts: RequestOptions): Promise<RawResponse> {
+    return this.readWithRetry(opts, async (response) => response);
+  }
+
+  private async readWithRetry<T>(opts: RequestOptions, read: (response: RawResponse) => Promise<T>): Promise<T> {
+    // Never replay a mutation, including after a timeout or session renewal.
+    if (isAcademicProfile() && !opts.forceAllowWrite && !['GET','HEAD'].includes((opts.method ?? 'GET').toUpperCase())) {
+      opts = { ...opts, retries: 0, allowRefresh: false };
+    }
     const retries = opts.retries ?? DEFAULT_RETRIES;
-    let lastError: unknown;
+    let lastError: BlackboardError | undefined;
 
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       if (attempt > 0) {
         const backoff = Math.min(2 ** attempt * 400, 5_000) + Math.random() * 200;
-        log.debug(`Retrying ${opts.path} in ${Math.round(backoff)}ms`, { attempt });
+        log.debug(`Retrying Blackboard request in ${Math.round(backoff)}ms`, { attempt });
         await new Promise((r) => setTimeout(r, backoff));
       }
       try {
-        return await this.throttle(() => this.attempt(opts));
+        return await this.throttle(async () => read(await this.attempt(opts)));
       } catch (err) {
-        lastError = err;
-        const be = toBlackboardError(err);
+        const be = requestError(err);
+        lastError = be;
 
         // An expired session is recoverable without the user: replay the
         // institution's SSO chain, then retry the request once.
         if (be.code === 'SESSION_EXPIRED' && opts.allowRefresh !== false) {
-          if (await this.tryRefresh()) {
-            log.info(`Session renewed; retrying ${opts.path}`);
-            return await this.throttle(() => this.attempt({ ...opts, allowRefresh: false }));
+          try {
+            if (await this.tryRefresh()) {
+              log.info('Session renewed; retrying Blackboard request');
+              return await this.throttle(async () => read(await this.attempt(opts)));
+            }
+          } catch (retryError) {
+            throw this.observeError(requestError(retryError));
           }
-          throw be;
+          throw this.observeError(be);
         }
 
         // Other auth failures and client errors will not fix themselves.
-        if (!['RATE_LIMITED', 'UPSTREAM', 'NETWORK'].includes(be.code)) throw be;
+        if (!['RATE_LIMITED', 'UPSTREAM', 'NETWORK'].includes(be.code)) throw this.observeError(be);
       }
     }
-    throw toBlackboardError(lastError);
+    throw this.observeError(toBlackboardError(lastError));
   }
 
-  private async attempt(opts: RequestOptions): Promise<RawResponse> {
+  private async attempt(opts: RequestOptions, redirects = 0): Promise<RawResponse> {
     const url = this.resolve(opts.path, opts.query);
     const method = (opts.method ?? 'GET').toUpperCase();
 
@@ -215,17 +263,26 @@ export class HttpClient {
       });
     }
 
+    const sendSession = !isAcademicProfile() || url.origin === this.session.baseUrl;
+    if (!sendSession && method !== 'GET' && method !== 'HEAD') {
+      throw new BlackboardError('FORBIDDEN', 'Requests outside the Blackboard origin are limited to file reads.');
+    }
     const headers: Record<string, string> = {
       'User-Agent': this.session.userAgent,
       Accept: 'application/json, text/plain, */*',
       'Accept-Language': 'en-US,en;q=0.9',
-      Cookie: await this.session.cookieHeader(url.toString()),
+      ...(sendSession ? { Cookie: await this.session.cookieHeader(url.toString()) } : {}),
       ...opts.headers,
     };
+    if (!sendSession) {
+      for (const key of Object.keys(headers)) {
+        if (/^(cookie|authorization|proxy-authorization|referer|origin|x-blackboard-xsrf)$/i.test(key)) delete headers[key];
+      }
+    }
 
     // Blackboard's Ultra API rejects non-GET requests that lack the echoed
     // CSRF token or an same-origin Origin header.
-    if (method !== 'GET' && method !== 'HEAD') {
+    if (sendSession && method !== 'GET' && method !== 'HEAD') {
       if (this.session.xsrfToken) headers['X-Blackboard-XSRF'] = this.session.xsrfToken;
       headers.Origin ??= this.session.baseUrl;
       headers.Referer ??= `${this.session.baseUrl}/ultra`;
@@ -243,8 +300,7 @@ export class HttpClient {
       }
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const signal = AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
     let res: Response;
     try {
@@ -253,21 +309,19 @@ export class HttpClient {
         headers,
         body: payload,
         redirect: 'manual',
-        signal: controller.signal,
+        signal,
       });
     } catch (err) {
-      if (controller.signal.aborted) {
+      if (signal.aborted) {
         throw new BlackboardError('NETWORK', `Request to ${url.pathname} timed out.`, {
           hint: 'The tenant may be slow or unreachable. Try again, or raise timeoutMs.',
           cause: err,
         });
       }
-      throw toBlackboardError(err);
-    } finally {
-      clearTimeout(timer);
+      throw requestError(err);
     }
 
-    await this.absorbCookies(res, url.toString());
+    if (sendSession) await this.absorbCookies(res, url.toString());
 
     // Manual redirect handling so we can re-authorise cookies per hop and
     // notice when we are being bounced to an SSO login page.
@@ -276,7 +330,11 @@ export class HttpClient {
       if (location) {
         const next = new URL(location, url);
         if (this.looksLikeLogin(next.pathname + next.search)) throw sessionExpired();
+        if (isAcademicProfile() && !opts.forceAllowWrite && method !== 'GET' && method !== 'HEAD') {
+          throw new BlackboardError('UPSTREAM', 'Write redirected. Verify in Blackboard before taking further action.');
+        }
         if ((opts.retries ?? DEFAULT_RETRIES) >= 0) {
+          if (redirects >= 5) throw new BlackboardError('UPSTREAM', 'Too many redirects from Blackboard.');
           return this.attempt({
             ...opts,
             path: next.toString(),
@@ -284,7 +342,7 @@ export class HttpClient {
             method: res.status === 303 || res.status === 302 ? 'GET' : method,
             body: res.status === 303 || res.status === 302 ? undefined : opts.body,
             retries: 0,
-          });
+          }, redirects + 1);
         }
       }
     }
@@ -348,18 +406,20 @@ export class HttpClient {
   }
 
   async json<T>(opts: RequestOptions): Promise<T> {
-    const res = await this.request(opts);
-    const text = await res.body.text();
-    if (!text) return undefined as T;
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      // An HTML body where JSON was expected almost always means a login wall.
-      if (/<html/i.test(text)) throw sessionExpired();
-      throw new BlackboardError('UPSTREAM', `Expected JSON from ${opts.path}, got something else.`, {
-        detail: text.slice(0, 300),
-      });
-    }
+    return this.readWithRetry(opts, async (res) => {
+      const text = await res.body.text();
+      if (!text) return undefined as T;
+      try {
+        const result = JSON.parse(text) as T;
+        if (res.status >= 200 && res.status < 300) this.lastSuccessfulQueryAt = new Date().toISOString();
+        return result;
+      } catch {
+        const html = /<\s*(?:!doctype\s+html|html|head|body|form)\b/i.test(text);
+        const login = this.looksLikeLogin(text) || /<input\b[^>]*\btype\s*=\s*["']?password\b/i.test(text);
+        if (html && login) throw sessionExpired();
+        throw new BlackboardError('UPSTREAM', 'Blackboard did not return the expected JSON response.');
+      }
+    });
   }
 
   async text(opts: RequestOptions): Promise<string> {

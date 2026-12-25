@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
 import { join, dirname } from 'node:path';
 import { BlackboardError } from './lib/errors.js';
@@ -51,7 +52,6 @@ export const CLIENTS: Record<ClientId, ClientSpec> = {
     configPath: join(home, '.claude.json'),
     key: 'mcpServers',
     format: 'json',
-    command: 'claude mcp add blackboard -- npx -y blackboard-mcp',
   },
   'claude-desktop': {
     id: 'claude-desktop',
@@ -104,22 +104,14 @@ export interface ServerEntry {
   env?: Record<string, string>;
 }
 
-/**
- * The server definition to register.
- *
- * `npx -y` rather than a global install: it keeps the client config valid
- * regardless of how the user installed the package, and picks up updates.
- */
-export function serverEntry(opts: { local?: boolean; allowWrites?: boolean } = {}): ServerEntry {
-  const env: Record<string, string> = {};
-  if (opts.allowWrites) env.BLACKBOARD_MCP_ALLOW_WRITES = '1';
-
-  const entry: ServerEntry = opts.local
-    ? { command: process.execPath, args: [join(process.cwd(), 'dist', 'cli.js')] }
-    : { command: 'npx', args: ['-y', 'blackboard-mcp'] };
-
-  if (Object.keys(env).length > 0) entry.env = env;
-  return entry;
+// Always register the built checkout, even when invoked outside the repository.
+export function serverEntry(opts: { allowWrites?: boolean } = {}): ServerEntry {
+  return {
+    command: process.execPath,
+    args: [fileURLToPath(new URL('./cli.js', import.meta.url))],
+    env: opts.allowWrites ? { BLACKBOARD_MCP_ACADEMIC_ACTIONS: '1', BLACKBOARD_MCP_PROFILE: 'academic' }
+      : { BLACKBOARD_MCP_PROFILE: 'academic' },
+  };
 }
 
 /**
@@ -142,13 +134,13 @@ function shapeFor(client: ClientSpec, entry: ServerEntry): Record<string, unknow
 /** Renders the TOML block Codex expects. */
 export function tomlBlock(entry: ServerEntry): string {
   const lines = [
-    '[mcp_servers.blackboard]',
+    '[mcp_servers.blackboard_community]',
     `command = ${JSON.stringify(entry.command)}`,
     `args = [${entry.args.map((a) => JSON.stringify(a)).join(', ')}]`,
   ];
   if (entry.env) {
     lines.push('');
-    lines.push('[mcp_servers.blackboard.env]');
+    lines.push('[mcp_servers.blackboard_community.env]');
     for (const [k, v] of Object.entries(entry.env)) {
       lines.push(`${k} = ${JSON.stringify(v)}`);
     }
@@ -174,7 +166,7 @@ export interface InstallResult {
  */
 export function install(
   clientId: ClientId,
-  opts: { write?: boolean; local?: boolean; allowWrites?: boolean } = {},
+  opts: { write?: boolean; allowWrites?: boolean } = {},
 ): InstallResult {
   const client = CLIENTS[clientId];
   if (!client) {
@@ -196,7 +188,7 @@ export function install(
   }
 
   const payload = shapeFor(client, entry);
-  const snippet = JSON.stringify({ [client.key]: { blackboard: payload } }, null, 2);
+  const snippet = JSON.stringify({ [client.key]: { blackboard_community: payload } }, null, 2);
 
   if (!opts.write || !client.configPath) {
     return {
@@ -224,8 +216,8 @@ export function install(
   }
 
   const bucket = (existing[client.key] as Record<string, unknown> | undefined) ?? {};
-  const already = bucket.blackboard !== undefined;
-  bucket.blackboard = payload;
+  const already = bucket.blackboard_community !== undefined;
+  bucket.blackboard_community = payload;
   existing[client.key] = bucket;
 
   mkdirSync(dirname(client.configPath), { recursive: true });
@@ -236,6 +228,6 @@ export function install(
     written: true,
     path: client.configPath,
     snippet,
-    note: `${already ? 'Updated' : 'Added'} the "blackboard" server in ${client.configPath}. Restart ${client.label} to pick it up.`,
+    note: `${already ? 'Updated' : 'Added'} the "blackboard_community" server in ${client.configPath}. Restart ${client.label} to pick it up.`,
   };
 }

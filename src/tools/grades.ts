@@ -61,7 +61,7 @@ function assertWritesEnabled(allowed: boolean): void {
   }
 }
 
-export function registerGradeTools(server: McpServer): void {
+export function registerGradeTools(server: McpServer, restricted = false): void {
   server.registerTool(
     'bb_list_grades',
     {
@@ -452,7 +452,7 @@ export function registerGradeTools(server: McpServer): void {
   );
   // ── writes ──────────────────────────────────────────────────────────────
 
-  server.registerTool(
+  if (!restricted) server.registerTool(
     'bb_save_draft',
     {
       title: 'Save a draft submission',
@@ -494,7 +494,7 @@ export function registerGradeTools(server: McpServer): void {
     }),
   );
 
-  server.registerTool(
+  if (!restricted) server.registerTool(
     'bb_submit_assignment',
     {
       title: 'Submit an assignment',
@@ -769,7 +769,7 @@ export function registerGradeTools(server: McpServer): void {
       );
     }),
   );
-  server.registerTool(
+  if (!restricted) server.registerTool(
     'bb_submit_quiz_attempt',
     {
       title: 'Submit a quiz or test attempt',
@@ -839,7 +839,7 @@ export function registerGradeTools(server: McpServer): void {
       );
     }),
   );
-  server.registerTool(
+  if (!restricted) server.registerTool(
     'bb_start_quiz_attempt',
     {
       title: 'Start a quiz attempt',
@@ -894,7 +894,7 @@ export function registerGradeTools(server: McpServer): void {
     }),
   );
 
-  server.registerTool(
+  if (!restricted) server.registerTool(
     'bb_save_quiz_answer',
     {
       title: 'Save an answer to a quiz question',

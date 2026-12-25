@@ -1,10 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getClient, guard, text, table, when, clip, section } from './helpers.js';
 import { displayName, courseLabel, roleLabel, type BbMembership } from '../client/index.js';
 import { viewGroups } from '../lib/groups.js';
 import { Session } from '../auth/session.js';
-import { loadConfigOrNull } from '../config.js';
+import { isAcademicProfile, loadConfigOrNull } from '../config.js';
+import { BlackboardError } from '../lib/errors.js';
+import { log } from '../lib/logger.js';
+import { readHealthStatus } from './health.js';
 
 export function registerCourseTools(server: McpServer): void {
   // ── identity & session ──────────────────────────────────────────────────
@@ -14,13 +18,18 @@ export function registerCourseTools(server: McpServer): void {
     {
       title: 'Who am I on Blackboard',
       description:
-        'Returns the signed-in Blackboard user (name, username, student id, email, institution roles) and the configured instance. Use this to confirm authentication is working before other calls.',
+        'Verifies the signed-in Blackboard identity and configured instance. The Academic profile omits institutional identifiers and email.',
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     guard('bb_whoami', async () => {
       const client = await getClient();
       const me = await client.whoami();
+      if (isAcademicProfile()) {
+        const name = displayName(me);
+        const identity = [me.id, me.userName, me.emailAddress].includes(name) ? 'Account verified' : name;
+        return text(`**${identity}** on ${client.config.label ?? client.config.baseUrl}`);
+      }
       return text(
         [
           `**${displayName(me)}** on ${client.config.label ?? client.config.baseUrl}`,
@@ -59,7 +68,7 @@ export function registerCourseTools(server: McpServer): void {
       const session = await Session.tryLoad();
       if (!config || !session) {
         return text(
-          'No Blackboard session stored.\n\nRun `blackboard-mcp auth login` in a terminal to sign in.',
+          'No Blackboard session stored.\n\nRun `blackboard-mcp-community auth login` in a terminal to sign in.',
         );
       }
       const rows: Array<Record<string, string | number | undefined>> = [
@@ -79,7 +88,7 @@ export function registerCourseTools(server: McpServer): void {
           field: 'expires in',
           value: secs > 0 ? `${Math.round(secs / 60)} min` : 'expired',
         });
-        live = secs > 0 ? 'Session is **live**.' : 'Session has **expired**. Run `blackboard-mcp auth login`.';
+        live = secs > 0 ? 'Session is **live**.' : 'Session has **expired**. Run `blackboard-mcp-community auth login`.';
       } catch (err) {
         live = `Could not reach Blackboard to verify: ${(err as Error).message}`;
       }
@@ -148,7 +157,22 @@ export function registerCourseTools(server: McpServer): void {
         })),
       );
 
-      return text(`${rows.length} course(s).\n\n${body}`);
+      const result = text(`${rows.length} course(s).\n\n${body}`);
+      if (!isAcademicProfile() || !process.env.BLACKBOARD_MCP_LOCAL_PROBE) return result;
+
+      const health = await readHealthStatus(async () => client);
+      if (health.authentication !== 'valid') {
+        throw new BlackboardError('NOT_AUTHENTICATED', 'Blackboard did not verify the configured account.');
+      }
+      const receipt = {
+        runId: randomUUID(), queriedAt: new Date().toISOString(),
+        coursesReturned: rows.length, identityVerified: true,
+      };
+      log.info('bb_list_courses tunnel receipt', receipt);
+      return {
+        ...text(`${rows.length} course(s).\n\n${body}\n\nReceipt: ${receipt.runId} (${receipt.queriedAt})`),
+        structuredContent: receipt,
+      };
     }),
   );
 
@@ -234,7 +258,7 @@ export function registerCourseTools(server: McpServer): void {
     {
       title: 'List course participants',
       description:
-        'Lists the people enrolled in a course with their roles. Useful for finding an instructor to contact. Pass `groupId` (from bb_list_groups) to list only the members of one group; bb_list_groups itself shows every group with its members.',
+        'Lists course participants and roles. The Academic profile reports instructional staff only. Use bb_list_groups to find your own team.',
       inputSchema: {
         courseId: z.string().describe('Course id, e.g. "_12345_1".'),
         role: z
@@ -244,16 +268,20 @@ export function registerCourseTools(server: McpServer): void {
         groupId: z
           .string()
           .optional()
-          .describe('Only the members of this group, e.g. "_249588_1" from bb_list_groups.'),
+          .describe('Only the members of this group, e.g. "_100_1" from bb_list_groups.'),
         limit: z.number().int().min(1).max(500).optional(),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     guard('bb_list_roster', async ({ courseId, role, groupId, limit }) => {
+      const restricted = isAcademicProfile();
+      if (restricted && role === 'students') {
+        throw new BlackboardError('FORBIDDEN', 'Student rosters are unavailable in the Academic profile.');
+      }
       const client = await getClient();
       let rows = await client.listRoster(courseId, { limit: limit ?? 200, groupId });
 
-      if (role === 'instructors') {
+      if (restricted || role === 'instructors') {
         rows = rows.filter((m) => m.courseRole?.isActAsInstructor === true || m.role === 'P');
       } else if (role === 'students') {
         rows = rows.filter((m) => m.role === 'S');
@@ -262,10 +290,10 @@ export function registerCourseTools(server: McpServer): void {
       return text(
         `${rows.length} participant(s).\n\n${table(
           rows.map((m) => ({
-            name: m.user ? displayName(m.user) : m.userId,
+            name: m.user ? displayName(m.user) : restricted ? 'Instructor' : m.userId,
             role: roleLabel(m),
-            email: m.user?.emailAddress,
-            userId: m.userId,
+            email: restricted ? undefined : m.user?.emailAddress,
+            userId: restricted ? undefined : m.userId,
           })),
         )}`,
       );
@@ -286,6 +314,7 @@ export function registerCourseTools(server: McpServer): void {
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     guard('bb_list_groups', async ({ courseId, mine, members }) => {
+      const ownGroups = mine || isAcademicProfile();
       const client = await getClient();
       const withMembers = members !== false;
       const [label, sets, groups, roster, me] = await Promise.all([
@@ -298,9 +327,9 @@ export function registerCourseTools(server: McpServer): void {
 
       const names = new Map(roster.map((m) => [m.userId, m.user ? displayName(m.user) : m.userId]));
       let views = viewGroups(groups, sets, names, me.id);
-      if (mine) views = views.filter((g) => g.isMine);
+      if (ownGroups) views = views.filter((g) => g.isMine);
       if (views.length === 0) {
-        return text(mine ? `You are not in any group in ${label}.` : `${label} has no groups.`);
+        return text(ownGroups ? `You are not in any group in ${label}.` : `${label} has no groups.`);
       }
 
       const setRows = sets.map((s) => ({
@@ -331,7 +360,7 @@ export function registerCourseTools(server: McpServer): void {
 
       const own = views.find((g) => g.isMine);
       const ownTable = own
-        ? `\n\n## ${own.title}: your team\n\n${table(own.members.map((m) => ({ name: person(m), userId: m.userId })))}`
+        ? `\n\n## ${own.title}: your team\n\n${table(own.members.map((m) => ({ name: person(m), userId: isAcademicProfile() ? undefined : m.userId })))}`
         : '';
 
       return text(

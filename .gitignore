@@ -15,3 +15,33 @@ docs/
 # Never commit registry credentials
 .npmrc
 .npmrc.*
+
+# Local sessions, tools, academic files and backups
+.codex/
+codex-bwrap-synthetic-mount-targets-*/
+.vscode/
+.idea/
+.blackboard-mcp*/
+private/
+state/
+config.json
+session.enc
+session.enc.*
+session.json
+session.cookies
+key
+endpoints.json
+cookies*
+*.pem
+*.key
+*.token
+*.log
+*.sqlite*
+*.db*
+*.bak
+*.zip
+*.tar*
+*.pdf
+*.docx
+*.xlsx
+*.pptx

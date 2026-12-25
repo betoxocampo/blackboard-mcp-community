@@ -21,16 +21,18 @@ interface RpcResponse {
  * Runs against a throwaway state directory so the suite can never read or
  * mutate a real stored session.
  */
-async function rpc(requests: Array<Record<string, unknown>>): Promise<RpcResponse[]> {
+async function rpc(requests: Array<Record<string, unknown>>, profile = 'standard'): Promise<RpcResponse[]> {
   const home = mkdtempSync(join(tmpdir(), 'bbmcp-test-'));
   const child = spawn(process.execPath, [cli], {
     env: {
       ...process.env,
       BLACKBOARD_MCP_HOME: home,
       BLACKBOARD_MCP_LOG_LEVEL: 'silent',
+      BLACKBOARD_MCP_PROFILE: profile,
       // Guarantee no inherited configuration leaks in.
       BLACKBOARD_URL: '',
       BLACKBOARD_COOKIE: '',
+      BLACKBOARD_MCP_ACADEMIC_ACTIONS: '',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -74,7 +76,7 @@ test('initializes and reports server identity', async () => {
   assert.ok(res, 'no response to initialize');
   assert.equal(res.error, undefined);
   const info = res.result?.serverInfo as { name?: string } | undefined;
-  assert.equal(info?.name, 'blackboard-mcp');
+  assert.equal(info?.name, 'blackboard-mcp-community');
   assert.ok(
     typeof res.result?.instructions === 'string' &&
       (res.result.instructions as string).includes('bb_list_courses'),
@@ -101,7 +103,7 @@ test('lists every tool group without a stored session', async () => {
     'bb_browse_course', 'bb_get_content', 'bb_search_content',
     'bb_read_file', 'bb_download_file', 'bb_list_files',
     'bb_list_grades', 'bb_get_grade_detail', 'bb_grade_summary',
-    'bb_todo', 'bb_calendar', 'bb_announcements', 'bb_activity_stream',
+    'bb_todo', 'bb_calendar', 'bb_announcements', 'bb_activity_stream', 'bb_get_full_message',
     'bb_raw_request', 'bb_batch_request', 'bb_list_endpoints',
   ]) {
     assert.ok(
@@ -131,6 +133,52 @@ test('exposes prompts and resources', async () => {
 
   const resources = (responses.find((r) => r.id === 4)?.result?.resources ?? []) as Array<{ uri: string }>;
   assert.ok(resources.some((r) => r.uri === 'blackboard://courses'), 'missing courses resource');
+});
+
+test('Academic exposes academic reads and excludes generic and write tools', async () => {
+  const responses = await rpc([
+    initialize,
+    initialized,
+    { jsonrpc: '2.0', id: 20, method: 'tools/list' },
+  ], '');
+  const tools = (responses.find((r) => r.id === 20)?.result?.tools ?? []) as Array<{
+    name: string;
+    annotations?: { readOnlyHint?: boolean };
+  }>;
+  const names = new Set(tools.map((tool) => tool.name));
+  assert.ok(names.has('bb_get_full_message'));
+  assert.ok(names.has('bb_list_courses'));
+  assert.ok(names.has('bb_read_file'));
+  assert.ok(names.has('bb_health_status'));
+  assert.ok(names.has('bb_daily_summary'));
+  for (const name of ['bb_raw_request', 'bb_batch_request', 'bb_mark_reviewed', 'bb_submit_assignment', 'bb_submit_quiz_attempt']) {
+    assert.equal(names.has(name), false, name);
+  }
+  assert.ok(tools.every((tool) => tool.annotations?.readOnlyHint === true));
+});
+
+test('Academic answers modern discovery and health calls through stdio without a legacy handshake', async () => {
+  const _meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const responses = await rpc([
+    { jsonrpc: '2.0', id: 30, method: 'server/discover', params: { _meta } },
+    { jsonrpc: '2.0', id: 31, method: 'tools/list', params: { _meta } },
+    { jsonrpc: '2.0', id: 32, method: 'tools/call', params: { _meta, name: 'bb_health_status', arguments: {} } },
+  ], 'academic');
+  const discover = responses.find(({ id }) => id === 30)?.result;
+  assert.deepEqual(discover?.supportedVersions, ['2026-07-28']);
+  assert.deepEqual(discover?.capabilities, { tools: {} });
+  for (const id of [30, 31, 32]) {
+    const response = responses.find((item) => item.id === id);
+    assert.equal(response?.error, undefined);
+    assert.equal(response?.result?.resultType, 'complete');
+    const meta = response?.result?._meta as Record<string, { name: string }> | undefined;
+    assert.equal(meta?.['io.modelcontextprotocol/serverInfo']?.name, 'blackboard-mcp-community');
+  }
+  assert.ok(Array.isArray(responses.find(({ id }) => id === 31)?.result?.tools));
+  assert.ok(responses.find(({ id }) => id === 32)?.result?.structuredContent);
 });
 
 test('an unauthenticated tool call returns a hint, not a crash', async () => {

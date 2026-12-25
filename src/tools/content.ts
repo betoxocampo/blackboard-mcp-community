@@ -6,6 +6,7 @@ import { htmlToText, extractEmbeddedFiles } from '../lib/extract.js';
 import { fmtBytes } from '../lib/files.js';
 import { recogniseExternalDocument, linkTargetOf } from '../lib/external.js';
 import { assignmentBriefOf } from '../lib/brief.js';
+import { isAcademicProfile } from '../config.js';
 
 /** Short, scannable label for a content item's type. */
 export function handlerLabel(handler: string | undefined): string {
@@ -26,12 +27,20 @@ export function handlerLabel(handler: string | undefined): string {
   return map[handler] ?? handler.replace('resource/x-bb-', '');
 }
 
+function forumIdOf(item: BbContent) {
+  if (!item.contentHandler?.includes('discussion')) return;
+  const detail = item.contentDetail?.[item.contentHandler];
+  const id = detail?.forumId ?? detail?.conferenceId ?? detail?.id;
+  return typeof id === 'string' ? id : undefined;
+}
+
 /** One row describing a content item, shared by the listing tools. */
 function contentRow(c: BbContent, showPath: boolean): Record<string, string | number | undefined> {
   const file = fileDetailOf(c);
   const detail = c.contentHandler ? c.contentDetail?.[c.contentHandler] : undefined;
   return {
     contentId: c.id,
+    forumId: forumIdOf(c),
     type: handlerLabel(c.contentHandler),
     [showPath ? 'path' : 'title']: clip(showPath ? (c._path ?? c.title) : c.title, 90),
     file: file?.fileName ? `${clip(file.fileName, 40)} (${fmtBytes(file.fileSize ?? 0)})` : undefined,
@@ -151,6 +160,7 @@ export function registerContentTools(server: McpServer): void {
         { field: 'title', value: item.title },
         { field: 'type', value: `${handlerLabel(handler)} (${handler ?? 'unknown'})` },
         { field: 'contentId', value: item.id },
+        { field: 'forumId', value: forumIdOf(item) },
         { field: 'parentId', value: item.parentId },
         { field: 'visibility', value: item.visibility },
         { field: 'modified', value: when(item.modifiedDate) },
@@ -176,13 +186,17 @@ export function registerContentTools(server: McpServer): void {
       const linkUrl = linkTargetOf(handler, item.contentDetail);
       if (linkUrl) {
         const external = recogniseExternalDocument(linkUrl);
-        linkInfo = external
+        if (isAcademicProfile() && external) {
+          linkInfo = `Linked ${external.kind} (${external.provider}). Open it in Blackboard for access.`;
+        } else {
+          linkInfo = external
           ? [
               linkUrl,
               '',
               `This is a linked ${external.kind} (${external.provider}). It holds no file in Blackboard, but **\`bb_read_file\` can read it directly**. Available formats: ${external.formats.join(', ')}.`,
             ].join('\n')
           : linkUrl;
+        }
       }
 
       // Assignments and tests carry their gradebook column, which is where the
@@ -220,7 +234,9 @@ export function registerContentTools(server: McpServer): void {
           { field: 'password required', value: brief.requiresPassword ? 'yes' : undefined },
           { field: 'secure browser', value: brief.requiresSecureBrowser ? 'required' : undefined },
           { field: 'webcam', value: brief.requiresWebcam ? 'required' : undefined },
-          { field: 'backtracking', value: brief.backtrackingProhibited ? 'not allowed' : undefined },
+          { field: 'delivery', value: brief.deliveryType === 'Item' ? 'one question at a time' : brief.deliveryType },
+          { field: 'backtracking', value: brief.backtrackingProhibited === true ? 'PROHIBITED. Review before advancing.'
+            : brief.backtrackingProhibited === false ? 'allowed by setting' : 'unknown. Verify before starting.' },
           { field: 'questions randomised', value: brief.questionsRandomised ? 'yes' : undefined },
           { field: 'reveals score', value: brief.showsScore === false ? 'no' : undefined },
           { field: 'reveals correct answers', value: brief.showsCorrectAnswers === false ? 'no' : undefined },

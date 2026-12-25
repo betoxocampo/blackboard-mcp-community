@@ -1,7 +1,10 @@
 import { CookieJar } from 'tough-cookie';
 import { Session, extractXsrf } from './session.js';
+import { expand } from '../client/endpoints.js';
+import type { BbUser } from '../client/types.js';
+import { isAcademicProfile } from '../config.js';
 import { BlackboardError } from '../lib/errors.js';
-import { log, redact } from '../lib/logger.js';
+import { log } from '../lib/logger.js';
 
 /**
  * Silent session renewal by replaying the institution's SSO redirect chain.
@@ -53,12 +56,21 @@ export async function refreshSession(
   session: Session,
   opts: { force?: boolean } = {},
 ): Promise<RefreshResult> {
-  const baseHost = new URL(session.baseUrl).hostname;
+  await session.adoptIfNewer();
+  const origin = new URL(session.baseUrl);
+  const baseHost = origin.hostname;
   const hops: string[] = [];
   const hostsSeen = new Set<string>([baseHost]);
+  if (isAcademicProfile() && !session.user?.id) {
+    return {
+      ...fail(hops, hostsSeen, 'the configured account must be verified before renewal'),
+      needsInteractiveLogin: true,
+    };
+  }
 
   // Work on a copy so a failed refresh cannot corrupt a still-usable session.
-  const jar = await cloneJar(session.jar);
+  const originalJar = session.jar;
+  const jar = await cloneJar(originalJar);
 
   // `force` walks the full provider chain even when the current session would
   // still be accepted. A live session short-circuits at `GET /ultra -> 200`,
@@ -76,7 +88,9 @@ export async function refreshSession(
     const target = new URL(url);
     hostsSeen.add(target.hostname);
 
-    if (!isAllowedHost(target.hostname, baseHost, session.idpHosts)) {
+    if (target.username || target.password ||
+        (target.hostname === baseHost ? target.origin !== origin.origin : target.protocol !== 'https:') ||
+        !isAllowedHost(target.hostname, baseHost, session.idpHosts)) {
       return fail(hops, hostsSeen, `refusing to send cookies to ${target.hostname}`);
     }
 
@@ -105,6 +119,9 @@ export async function refreshSession(
       headers.Origin = target.origin;
     }
 
+    if (session.jar !== originalJar || await session.adoptIfNewer()) {
+      return fail(hops, hostsSeen, 'a newer sign-in arrived during renewal');
+    }
     let res: Response;
     try {
       res = await fetch(url, {
@@ -138,7 +155,12 @@ export async function refreshSession(
       return fail(hops, hostsSeen, `HTTP ${res.status} at ${target.hostname}${target.pathname}`);
     }
 
-    const html = await res.text();
+    let html: string;
+    try {
+      html = await res.text();
+    } catch {
+      return fail(hops, hostsSeen, `network error reading the response at ${target.hostname}`);
+    }
 
     // ── did the IdP demand a real sign-in? ──
     if (needsInteractiveLogin(html, target.hostname, baseHost)) {
@@ -154,7 +176,8 @@ export async function refreshSession(
     // ── an auto-submitting form is the SSO handoff; replay it ──
     const form = parseAutoSubmitForm(html, url);
     if (form) {
-      log.debug(`SSO handoff: POST ${form.action}`, { fields: [...form.fields.keys()] });
+      const destination = new URL(form.action);
+      log.debug(`SSO handoff: POST ${destination.hostname}${destination.pathname}`, { fields: [...form.fields.keys()] });
       url = form.action;
       method = form.method;
       body = new URLSearchParams([...form.fields.entries()]);
@@ -190,6 +213,24 @@ export async function refreshSession(
     if (target.hostname === baseHost) {
       const after = await sessionCookieFingerprint(jar, session.baseUrl);
       if (after && after !== before) {
+        if (session.jar !== originalJar || await session.adoptIfNewer()) {
+          return fail(hops, hostsSeen, 'a newer sign-in arrived during renewal');
+        }
+        const user = await verifyRenewedIdentity(session, jar, hops);
+        if (!user) return fail(hops, hostsSeen, 'Blackboard did not verify the renewed session');
+        if (session.user?.id && user.id !== session.user.id) {
+          return {
+            ...fail(hops, hostsSeen, 'Blackboard returned a different account after renewal'),
+            needsInteractiveLogin: true,
+          };
+        }
+        if (!await sessionCookieFingerprint(jar, session.baseUrl)) {
+          return fail(hops, hostsSeen, 'Blackboard removed the session cookie during verification');
+        }
+        if (session.jar !== originalJar || await session.adoptIfNewer()) {
+          return fail(hops, hostsSeen, 'a newer sign-in arrived during renewal');
+        }
+
         // When the chain actually visited the provider it is authoritative
         // about which one this tenant uses, so every other host's cookies were
         // speculative and can go: login has to import broadly (the IdP is
@@ -204,16 +245,27 @@ export async function refreshSession(
         const external = [...hostsSeen].filter((h) => h !== baseHost);
         if (external.length > 0) {
           await pruneToHosts(jar, [baseHost, ...hostsSeen, ...session.idpHosts]);
-          session.idpHosts = external;
         }
-        session.jar = jar;
-        session.xsrfToken = await extractXsrf(jar, session.baseUrl);
-        session.capturedAt = new Date();
-        await session.persist();
-        log.info('Session refreshed silently', {
-          hops: hops.length,
-          xsrf: session.xsrfToken ? redact(session.xsrfToken) : null,
+        const xsrfToken = await extractXsrf(jar, session.baseUrl);
+        const previous = {
+          jar: session.jar, xsrfToken: session.xsrfToken, capturedAt: session.capturedAt,
+          user: session.user, idpHosts: session.idpHosts, lastVerifiedRenewalAt: session.lastVerifiedRenewalAt,
+        };
+        const capturedAt = new Date();
+        Object.assign(session, {
+          jar, xsrfToken, capturedAt,
+          user: session.user?.id ? session.user : { id: user.id, userName: user.userName },
+          idpHosts: external.length ? external : session.idpHosts,
+          lastVerifiedRenewalAt: capturedAt.toISOString(),
         });
+        try {
+          await session.persist();
+        } catch (error) {
+          if (session.jar === jar) Object.assign(session, previous);
+          throw error;
+        }
+        if (session.jar !== jar) return fail(hops, hostsSeen, 'a newer sign-in arrived during renewal');
+        log.info('Session refreshed and account verified', { hops: hops.length });
         return { ok: true, hops, hostsSeen: [...hostsSeen] };
       }
       return fail(
@@ -229,6 +281,34 @@ export async function refreshSession(
   }
 
   return fail(hops, hostsSeen, `exceeded ${MAX_HOPS} redirects`);
+}
+
+/** Prove the candidate cookie on the API without committing it to the session jar. */
+async function verifyRenewedIdentity(session: Session, jar: CookieJar, hops: string[]): Promise<BbUser | null> {
+  const target = new URL(expand('self'), session.baseUrl);
+  if (target.origin !== new URL(session.baseUrl).origin || target.username || target.password) return null;
+  try {
+    const response = await fetch(target, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': session.userAgent,
+        Cookie: await jar.getCookieString(target.href),
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12_000),
+    });
+    hops.push(`GET ${target.hostname}${target.pathname} -> ${response.status}`);
+    if (!response.ok) return null;
+    const user = await response.json() as BbUser | null;
+    if (typeof user?.id !== 'string' || user.id.length === 0) return null;
+    for (const raw of response.headers.getSetCookie?.() ?? []) {
+      await jar.setCookie(raw, target.href, { ignoreError: true });
+    }
+    return user;
+  } catch {
+    return null;
+  }
 }
 
 function fail(hops: string[], hostsSeen: Set<string>, reason: string): RefreshResult {

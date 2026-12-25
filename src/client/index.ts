@@ -2,7 +2,7 @@ import { Session } from '../auth/session.js';
 import { loadConfigOrNull, type Config } from '../config.js';
 import { HttpClient } from './http.js';
 import { expand } from './endpoints.js';
-import { notConfigured, BlackboardError } from '../lib/errors.js';
+import { notConfigured, BlackboardError, toBlackboardError } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
 import type {
   Paged, BbUser, BbCourse, BbTerm, BbMembership, BbContent, BbAttachment,
@@ -67,7 +67,7 @@ export class BlackboardClient {
     const session = await Session.load();
     if (session.baseUrl !== config.baseUrl) {
       throw new BlackboardError('NOT_AUTHENTICATED', 'Stored session belongs to a different instance.', {
-        hint: `Session is for ${session.baseUrl} but config points at ${config.baseUrl}. Run \`blackboard-mcp auth login\` again.`,
+        hint: `Session is for ${session.baseUrl} but config points at ${config.baseUrl}. Run \`blackboard-mcp-community auth login\` again.`,
       });
     }
     return new BlackboardClient(new HttpClient(session, config), config);
@@ -169,11 +169,12 @@ export class BlackboardClient {
       number | { timeBeforeTimeout?: number; seconds?: number; value?: number }
     >({ path: expand('sessionTtl'), retries: 0, allowRefresh: false });
 
-    if (typeof res === 'number') return res;
-    if (typeof res?.timeBeforeTimeout === 'number') {
-      return Math.round(res.timeBeforeTimeout / 1000);
+    const remaining = typeof res === 'number' ? res : typeof res?.timeBeforeTimeout === 'number'
+      ? Math.round(res.timeBeforeTimeout / 1000) : res?.seconds ?? res?.value;
+    if (typeof remaining !== 'number' || !Number.isFinite(remaining)) {
+      throw new BlackboardError('UPSTREAM', 'Blackboard did not report the session timeout.');
     }
-    return res?.seconds ?? res?.value ?? 0;
+    return remaining;
   }
 
   /** Extends the session without doing real work. */
@@ -196,26 +197,30 @@ export class BlackboardClient {
    *  - **Silent renewal** replays the institution's SSO chain, which recovers a
    *    session that expired anyway (laptop asleep, absolute-lifetime cap).
    *
-   * The result is that a user signs in once and is not asked again for as long
-   * as their identity-provider session lives. Typically weeks.
-   *
    * Returns a stop function.
    */
   startSessionKeeper(opts: { intervalMs?: number; thresholdSeconds?: number } = {}): () => void {
     const interval = opts.intervalMs ?? 10 * 60_000;
     const threshold = opts.thresholdSeconds ?? 20 * 60;
     let stopped = false;
+    let checking = false;
+
+    const renewExpired = async (): Promise<void> => {
+      const renewed = await this.http.tryRefresh();
+      const { interactiveLoginRequired } = this.http.healthSnapshot();
+      if (renewed) log.info('Session restored');
+      else if (interactiveLoginRequired) log.info('Blackboard requires interactive sign-in');
+    };
 
     const tick = async (): Promise<void> => {
-      if (stopped) return;
+      if (stopped || checking) return;
+      checking = true;
       try {
         // The user may have signed in again since this process started.
-        await this.http.session.adoptIfNewer();
+        await this.http.adoptStoredSession();
         const remaining = await this.sessionSecondsRemaining();
         if (remaining <= 0) {
-          log.info('Session expired; attempting silent renewal');
-          const ok = await this.http.tryRefresh();
-          log.info(ok ? 'Session renewed' : 'Silent renewal unavailable. User must sign in again');
+          await renewExpired();
           return;
         }
         if (remaining < threshold) {
@@ -223,10 +228,11 @@ export class BlackboardClient {
           await this.keepAlive();
         }
       } catch (err) {
-        // A failed probe is usually the session already being gone; let the
-        // renewal path handle it rather than treating it as fatal.
-        log.debug('Session keeper tick failed', (err as Error).message);
-        await this.http.tryRefresh().catch(() => false);
+        const { code } = toBlackboardError(err);
+        log.debug('Session keeper check failed', { code });
+        if (code === 'SESSION_EXPIRED') await renewExpired().catch(() => {});
+      } finally {
+        checking = false;
       }
     };
 
@@ -249,6 +255,9 @@ export class BlackboardClient {
       path: expand('self'),
       query: { expand: 'systemRoles,insRoles' },
     });
+    if (!user?.id || (this.http.session.user?.id && user.id !== this.http.session.user.id)) {
+      throw new BlackboardError('NOT_AUTHENTICATED', 'Blackboard did not verify the configured account.');
+    }
     this.selfCache = user;
     this.http.session.user = {
       id: user.id,
@@ -949,14 +958,12 @@ export class BlackboardClient {
    * `submit: true` moves it to `NEEDS_GRADING`, which is what an instructor
    * sees as a submission, and is **not** reversible by this API.
    *
-   * File attachments are not supported: `studentSubmissionFiles` is always sent
-   * empty, because the upload flow has never been captured and guessing at it
-   * risks a submission that looks complete but carries no work.
+   * The Academic adapter verifies each staged file against the draft before submission.
    */
   async writeAttempt(
     courseId: string,
     attemptId: string,
-    opts: { text: string; submit: boolean; scoreProviderHandle?: string },
+    opts: { text: string; submit: boolean; scoreProviderHandle?: string; files?: BbAttemptFile[] },
   ): Promise<BbAttempt> {
     const handle = opts.scoreProviderHandle ?? 'resource/x-bb-assessment';
     return this.http.json<BbAttempt>({
@@ -970,7 +977,7 @@ export class BlackboardClient {
         status: opts.submit ? 'NEEDS_GRADING' : 'IN_PROGRESS',
         toolAttemptDetail: { [handle]: { type: 'Test', scoreProviderHandle: handle } },
         studentSubmission: { rawText: opts.text },
-        studentSubmissionFiles: [],
+        studentSubmissionFiles: opts.files ?? [],
       },
       headers: { 'Content-Type': 'application/json' },
     });
@@ -1102,7 +1109,7 @@ export class BlackboardClient {
    * on every call. Wider windows are split into 16-day requests and merged;
    * an item on a boundary arrives twice and is kept once.
    */
-  async listTodo(opts: { since: string; until: string }): Promise<BbTodoItem[]> {
+  async listTodo(opts: { since: string; until: string; annotateSubmissions?: boolean }): Promise<BbTodoItem[]> {
     const from = Date.parse(opts.since);
     const to = Date.parse(opts.until);
     const windows: Array<{ since: string; until: string }> = [];
@@ -1111,7 +1118,7 @@ export class BlackboardClient {
       windows.push({ since: new Date(start).toISOString(), until: new Date(end).toISOString() });
     }
     // A window that will not parse is passed through, and the server judges it.
-    if (windows.length === 0) windows.push(opts);
+    if (windows.length === 0) windows.push({ since: opts.since, until: opts.until });
 
     const pages = await Promise.all(
       windows.map((w) => this.http.json<BbTodoResponse>({ path: expand('todoItems'), query: w })),
@@ -1121,7 +1128,7 @@ export class BlackboardClient {
     const tag = (rows: BbTodoItem[] | undefined, bucket: BbTodoItem['_bucket']): BbTodoItem[] =>
       (rows ?? [])
         .filter((r) => {
-          const key = `${r.column?.id ?? r.title}|${r.dueDate}`;
+          const key = JSON.stringify([r.column?.courseId, r.column?.id ?? r.title, r.dueDate]);
           if (seen.has(key)) return false;
           seen.add(key);
           return true;
@@ -1131,11 +1138,13 @@ export class BlackboardClient {
           _bucket: bucket,
           _courseId: r.column?.courseId,
         }));
-    return this.annotateSubmissions([
+    const items = [
       ...pages.flatMap((p) => tag(p?.overdueItems, 'overdue')),
       ...pages.flatMap((p) => tag(p?.dueTodayItems, 'dueToday')),
       ...pages.flatMap((p) => tag(p?.futureDueItems, 'upcoming')),
-    ]);
+    ];
+    // Daily summary already reads the same gradebook rows for all courses.
+    return opts.annotateSubmissions === false ? items : this.annotateSubmissions(items);
   }
 
   /**

@@ -44,10 +44,12 @@ export interface AssignmentBrief {
   lateAttemptsBlocked?: boolean;
   /** Present when the assessment is timed. */
   timer?: string;
+  timeLimit?: number;
   /** Conditions worth warning a student about before they start. */
   requiresPassword?: boolean;
   requiresSecureBrowser?: boolean;
   requiresWebcam?: boolean;
+  deliveryType?: string;
   backtrackingProhibited?: boolean;
   questionsRandomised?: boolean;
   /** What the tenant will reveal after submitting. */
@@ -129,9 +131,11 @@ export function assignmentBriefOf(item: BbContent): AssignmentBrief | null {
     dueDateEnforced: bool(settings.isDueDateEnforced) ?? bool(column.enforceDueDate),
     lateAttemptsBlocked: bool(settings.isLateAttemptCreationDisallowed),
     timer: str(settings.timerCompletion),
+    timeLimit: num(settings.timeLimit),
     requiresPassword: bool(settings.isPasswordRequired),
     requiresSecureBrowser: bool(settings.isSecureBrowserRequiredToTake),
     requiresWebcam: bool(settings.isWebcamRequired),
+    deliveryType: str(settings.deliveryType),
     backtrackingProhibited: bool(settings.isBacktrackingProhibited),
     questionsRandomised: bool(settings.isRandomizationOfQuestionsRequired),
     showsScore: bool(settings.isScoreShown),
@@ -141,6 +145,7 @@ export function assignmentBriefOf(item: BbContent): AssignmentBrief | null {
 
   // An item with nothing useful is not a brief.
   const informative =
+    brief.timeLimit !== undefined || brief.timer !== undefined || brief.backtrackingProhibited !== undefined || brief.deliveryType !== undefined ||
     brief.instructionsText ||
     brief.dueDate !== undefined ||
     brief.pointsPossible !== undefined ||

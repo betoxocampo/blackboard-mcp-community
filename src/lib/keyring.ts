@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
+import { rmSync, readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
 import { platform } from 'node:os';
 import { keyfilePath, stateDir, ensureDir } from './paths.js';
 import { log } from './logger.js';
 
 const run = promisify(execFile);
 
-const SERVICE = 'blackboard-mcp';
+const SERVICE = 'blackboard-mcp-community';
 const ACCOUNT = 'session-encryption-key';
 
 /**
@@ -95,6 +95,7 @@ function readOrCreateKeyfile(): Buffer {
 
 /** Removes the key from wherever it lives. Used by `auth logout --purge`. */
 export async function deleteKey(): Promise<void> {
+  rmSync(keyfilePath(), { force: true });
   try {
     if (platform() === 'darwin') {
       await run('security', ['delete-generic-password', '-s', SERVICE, '-a', ACCOUNT]);

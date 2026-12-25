@@ -216,7 +216,7 @@ async function importSqlite(): Promise<{ DatabaseSync: new (p: string, o?: unkno
     };
   } catch (cause) {
     throw new BlackboardError('UNSUPPORTED', 'Reading browser cookies needs Node 22.5 or newer.', {
-      hint: `You are on ${process.version}. Upgrade Node, or sign in with \`blackboard-mcp auth login --paste\` instead.`,
+      hint: `You are on ${process.version}. Upgrade Node, or sign in with \`blackboard-mcp-community auth login --paste\` instead.`,
       cause,
     });
   }
@@ -264,7 +264,7 @@ async function chromiumKey(profile: BrowserProfile): Promise<{ v10?: Buffer; gcm
       password = stdout.trim();
     } catch (cause) {
       throw new BlackboardError('FORBIDDEN', `macOS did not release the ${profile.browser} cookie key.`, {
-        hint: 'A keychain prompt may have appeared. Approve it and retry. If you denied it, run `security find-generic-password -s "Chrome Safe Storage"` once to re-prompt, or use `blackboard-mcp auth login --paste`.',
+        hint: 'A keychain prompt may have appeared. Approve it and retry. If you denied it, run `security find-generic-password -s "Chrome Safe Storage"` once to re-prompt, or use `blackboard-mcp-community auth login --paste`.',
         cause,
       });
     }
@@ -330,7 +330,7 @@ async function dpapiUnprotect(blob: Buffer): Promise<Buffer> {
     return Buffer.from(stdout.trim(), 'base64');
   } catch (cause) {
     throw new BlackboardError('UNSUPPORTED', 'Windows would not unwrap the browser encryption key.', {
-      hint: 'Use `blackboard-mcp auth login --paste` instead.',
+      hint: 'Use `blackboard-mcp-community auth login --paste` instead.',
       cause,
     });
   }
@@ -349,7 +349,7 @@ function decryptValue(
   // than returning corrupt bytes.
   if (prefix === 'v20') {
     throw new BlackboardError('UNSUPPORTED', 'This browser uses App-Bound Encryption (Chrome 127+ on Windows).', {
-      hint: 'Cookie import cannot work here by design. Use `blackboard-mcp auth login --browser` (drives a real browser) or `--paste`.',
+      hint: 'Cookie import cannot work here by design. Use `blackboard-mcp-community auth login --browser` (drives a real browser) or `--paste`.',
     });
   }
 

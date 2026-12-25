@@ -1,0 +1,13 @@
+{
+  "since": 10, "nextSince": 20, "complete": true,
+  "sections": {"alerts":"ok","cancellationCandidates":"ok"},
+  "alerts": [
+    {"id":"luna","action":"recordar","date":"2040-05-10","revision":1},
+    {"id":"sol","action":"revisar","date":"2040-05-13","revision":1},
+    {"id":"nube","action":"revisar","date":"2040-05-14","revision":2}
+  ],
+  "cancellationCandidates": [
+    {"id":"luna","action":"revisar","date":"2040-05-10","revision":1},
+    {"id":"sol","action":"revisar","date":"2040-05-13","revision":1}
+  ]
+}

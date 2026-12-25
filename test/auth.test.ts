@@ -88,9 +88,8 @@ describe('SSO handoff form parsing', () => {
 
 describe('Chromium timestamp conversion', () => {
   test('converts microseconds-since-1601 to Unix milliseconds', () => {
-    // 13435163402234155 was a real cookie expiry that overflowed a JS
-    // safe integer and had to be read as text.
-    const ms = chromeTimeToMs(13435163402234155);
+    // Synthetic Chromium time beyond Number.MAX_SAFE_INTEGER.
+    const ms = chromeTimeToMs(13440000000000000);
     const year = new Date(ms).getUTCFullYear();
     assert.ok(year >= 2026 && year <= 2028, `unexpected year ${year}`);
   });

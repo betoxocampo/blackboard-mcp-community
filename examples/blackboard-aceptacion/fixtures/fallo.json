@@ -1,0 +1,5 @@
+{
+  "since": 10, "nextSince": 18, "complete": true,
+  "sections": {"alerts":"ok","cancellationCandidates":"error"},
+  "alerts": [{"id":"nube","action":"revisar","date":"2040-05-14","revision":1}]
+}

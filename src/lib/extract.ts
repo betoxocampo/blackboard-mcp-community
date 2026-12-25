@@ -1,7 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { extname } from 'node:path';
-import { BlackboardError } from './errors.js';
+import { buffer } from 'node:stream/consumers';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { log } from './logger.js';
+import type { OfficeFormat } from './extract-office.js';
 
 /**
  * Text extraction for downloaded course material.
@@ -16,7 +18,7 @@ export interface ExtractResult {
   /** The extracted window. */
   text: string;
   /** How the file was parsed. */
-  format: 'pdf' | 'html' | 'text' | 'unsupported';
+  format: 'pdf' | 'html' | 'text' | OfficeFormat | 'unsupported';
   /** Total pages, for paginated formats. */
   totalPages?: number;
   /** Inclusive 1-based page range this window covers. */
@@ -36,7 +38,7 @@ export interface ExtractOptions {
   maxPages?: number;
   /** Hard character ceiling for the returned window. */
   maxChars?: number;
-  /** Byte offset for non-paginated formats, for windowing long text. */
+  /** Character offset in flat text or within the first requested PDF page. */
   charOffset?: number;
   /** MIME type, when the caller knows it more reliably than the extension. */
   mimeType?: string;
@@ -44,6 +46,8 @@ export interface ExtractOptions {
 
 const DEFAULT_MAX_CHARS = 20_000;
 const DEFAULT_MAX_PAGES = 15;
+const MAX_PDF_BYTES = 24 * 1024 * 1024;
+const MAX_TEXT_BYTES = 12 * 1024 * 1024;
 
 /** Extensions we can turn into text, keyed by how. */
 const TEXT_EXTENSIONS = new Set([
@@ -55,20 +59,19 @@ const TEXT_EXTENSIONS = new Set([
 
 const HTML_EXTENSIONS = new Set(['.html', '.htm', '.xhtml']);
 
-/**
- * Formats we can fetch but not read.
- *
- * Office formats are ZIP containers; parsing them needs a real unzip
- * implementation, which Node does not ship and which is not worth a native
- * dependency here. The file still downloads fine. Only extraction is refused,
- * with a message that says so.
- */
+const OFFICE_FORMATS = new Map<string, OfficeFormat>([
+  ['.docx', 'docx'],
+  ['.pptx', 'pptx'],
+  ['.xlsx', 'xlsx'],
+  ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
+  ['application/vnd.openxmlformats-officedocument.presentationml.presentation', 'pptx'],
+  ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
+]);
+
+/** Formats we can download without extracting. */
 const KNOWN_BINARY: Record<string, string> = {
-  '.docx': 'Word document',
   '.doc': 'legacy Word document',
-  '.pptx': 'PowerPoint deck',
   '.ppt': 'legacy PowerPoint deck',
-  '.xlsx': 'Excel workbook',
   '.xls': 'legacy Excel workbook',
   '.zip': 'ZIP archive',
   '.rar': 'RAR archive',
@@ -86,35 +89,114 @@ const KNOWN_BINARY: Record<string, string> = {
   '.ipynb': 'Jupyter notebook',
 };
 
+type FileFormat = Exclude<ExtractResult['format'], 'unsupported'>;
+
+interface FileExtractionRequest {
+  task: 'blackboard-file-extraction';
+  filePath: string;
+  format: FileFormat;
+  options: ExtractOptions & { maxChars: number };
+}
+
+function unavailable(note: string): ExtractResult {
+  return { text: '', format: 'unsupported', totalChars: 0, truncated: false, note };
+}
+
 export async function extractText(
   filePath: string,
   opts: ExtractOptions = {},
 ): Promise<ExtractResult> {
-  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const ext = extname(filePath).toLowerCase();
-  const mime = opts.mimeType ?? '';
-
+  const mime = opts.mimeType?.split(';')[0]?.trim().toLowerCase() ?? '';
+  let format: FileFormat | undefined;
   if (ext === '.pdf' || mime === 'application/pdf') {
-    return extractPdf(filePath, { ...opts, maxChars });
+    format = 'pdf';
+  } else {
+    format = OFFICE_FORMATS.get(ext) ?? OFFICE_FORMATS.get(mime);
+    if (!format && (HTML_EXTENSIONS.has(ext) || mime.includes('html'))) format = 'html';
+    if (!format && (TEXT_EXTENSIONS.has(ext) || mime.startsWith('text/') || mime.includes('json'))) format = 'text';
   }
-  if (HTML_EXTENSIONS.has(ext) || mime.includes('html')) {
-    const html = readFileSync(filePath, 'utf8');
-    return windowText(htmlToText(html), 'html', maxChars, opts.charOffset ?? 0);
-  }
-  if (TEXT_EXTENSIONS.has(ext) || mime.startsWith('text/') || mime.includes('json')) {
-    return windowText(readFileSync(filePath, 'utf8'), 'text', maxChars, opts.charOffset ?? 0);
-  }
+
+  if (format) return runExtraction({
+    task: 'blackboard-file-extraction', filePath, format,
+    options: { ...opts, maxChars: Math.max(1, opts.maxChars ?? DEFAULT_MAX_CHARS) },
+  });
 
   const label = KNOWN_BINARY[ext];
-  return {
-    text: '',
-    format: 'unsupported',
-    totalChars: 0,
-    truncated: false,
-    note: label
-      ? `Cannot extract text from a ${label} (${ext}). The file is downloaded and available at the path above; open it locally.`
-      : `Unrecognised file type "${ext || mime || 'unknown'}". The file is downloaded and available at the path above.`,
-  };
+  return unavailable(label
+    ? `Cannot extract text from a ${label} (${ext}). The file is downloaded and available at the path above; open it locally.`
+    : `Unrecognised file type "${ext || mime || 'unknown'}". The file is downloaded and available at the path above.`);
+}
+
+let extractionActive = false;
+
+async function runExtraction(request: FileExtractionRequest): Promise<ExtractResult> {
+  if (extractionActive) return unavailable('Another file is being read. Retry shortly or open the downloaded file locally.');
+
+  extractionActive = true;
+  let worker: Worker | undefined;
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    const activeWorker = new Worker(new URL(import.meta.url), {
+      workerData: request,
+      env: {},
+      execArgv: [],
+      resourceLimits: { maxOldGenerationSizeMb: 192, maxYoungGenerationSizeMb: 24, stackSizeMb: 4 },
+      stdout: true,
+      stderr: true,
+    });
+    worker = activeWorker;
+    activeWorker.stdout.resume();
+    activeWorker.stderr.resume();
+    return await new Promise<ExtractResult>((resolve) => {
+      activeWorker.once('message', resolve);
+      activeWorker.once('error', (error) => {
+        const note = (error as NodeJS.ErrnoException).code === 'ERR_WORKER_OUT_OF_MEMORY'
+          ? 'Extraction reached its memory limit. Open the downloaded file locally.'
+          : 'Extraction failed. Open the downloaded file locally.';
+        resolve(unavailable(note));
+      });
+      activeWorker.once('exit', () => resolve(unavailable('Extraction stopped. Open the downloaded file locally.')));
+      timeout = setTimeout(() => resolve(unavailable('Extraction reached its time limit. Open the downloaded file locally.')), 15_000);
+    });
+  } finally {
+    clearTimeout(timeout);
+    try {
+      await worker?.terminate();
+    } finally {
+      extractionActive = false;
+    }
+  }
+}
+
+async function extractLocal({ filePath, format, options }: FileExtractionRequest): Promise<ExtractResult> {
+  if (format === 'pdf' || format === 'html' || format === 'text') {
+    const limit = format === 'pdf' ? MAX_PDF_BYTES : MAX_TEXT_BYTES;
+    const bytes = await buffer(createReadStream(filePath, { end: limit }));
+    if (bytes.length > limit) {
+      return unavailable(`Extraction limits ${format.toUpperCase()} input to ${limit / 1024 ** 2} MiB. Open the downloaded file locally.`);
+    }
+    if (format === 'pdf') return extractPdf(bytes, options);
+    const text = bytes.toString('utf8');
+    return windowText(format === 'html' ? htmlToText(text) : text, format, options.maxChars, options.charOffset ?? 0);
+  }
+
+  const { extractOffice } = await import('./extract-office.js');
+  const parsed = await extractOffice({ filePath, format });
+  if (parsed.status === 'unavailable') {
+    return unavailable('The optional Office parser is unavailable on this installation. Open the downloaded file locally.');
+  }
+  if (parsed.status === 'limit') {
+    return unavailable('Office extraction reached a size, memory, or time limit. Open the downloaded file locally.');
+  }
+  if (parsed.status !== 'ok') {
+    return unavailable('Office extraction failed. The file may be damaged, encrypted, or have a different format. Open the downloaded file locally.');
+  }
+  const window = windowText(parsed.text, format, options.maxChars, options.charOffset ?? 0);
+  const notes = [window.note];
+  if (parsed.hasWarnings) notes.push('The Office parser reported warnings. The extracted text may be incomplete.');
+  if (!parsed.text.trim()) notes.push('No text was extracted. Embedded images and attachments are not read.');
+  return { ...window, note: notes.filter(Boolean).join(' ') || undefined };
 }
 
 /**
@@ -123,22 +205,23 @@ export async function extractText(
  * unpdf bundles a serverless build of pdf.js, so this needs no native module
  * and no system dependency.
  */
-async function extractPdf(filePath: string, opts: ExtractOptions & { maxChars: number }): Promise<ExtractResult> {
+async function extractPdf(input: Buffer, opts: ExtractOptions & { maxChars: number }): Promise<ExtractResult> {
   const { extractText: unpdfExtract, getDocumentProxy } = await import('unpdf');
-  const bytes = new Uint8Array(readFileSync(filePath));
+  const bytes = new Uint8Array(input);
 
   let pages: string[];
   let totalPages: number;
   try {
-    const pdf = await getDocumentProxy(bytes);
-    const result = await unpdfExtract(pdf, { mergePages: false });
-    pages = (result.text as unknown as string[]) ?? [];
-    totalPages = result.totalPages ?? pages.length;
-  } catch (cause) {
-    throw new BlackboardError('UNSUPPORTED', 'Could not parse this PDF.', {
-      hint: 'It may be encrypted, malformed, or a scanned image with no text layer. Scanned PDFs need OCR, which this server does not perform.',
-      cause,
-    });
+    const pdf = await getDocumentProxy(bytes, { useWorkerFetch: false, maxImageSize: 0 });
+    try {
+      const result = await unpdfExtract(pdf, { mergePages: false });
+      pages = result.text;
+      totalPages = result.totalPages;
+    } finally {
+      await pdf.loadingTask.destroy();
+    }
+  } catch {
+    return unavailable('Could not parse this PDF. It may be encrypted or malformed. Open the downloaded file locally.');
   }
 
   const totalChars = pages.reduce((n, p) => n + p.length, 0);
@@ -158,28 +241,45 @@ async function extractPdf(filePath: string, opts: ExtractOptions & { maxChars: n
 
   const from = Math.max(1, opts.fromPage ?? 1);
   const maxPages = opts.maxPages ?? DEFAULT_MAX_PAGES;
+  const offset = Math.max(0, opts.charOffset ?? 0);
+  if (from > totalPages) return {
+    text: '', format: 'pdf', totalPages, totalChars, truncated: false,
+    note: `Page ${from} is outside this PDF's ${totalPages} pages.`,
+  };
 
   const chunks: string[] = [];
   let used = 0;
   let last = from - 1;
+  let nextOffset: number | undefined;
   for (let p = from; p <= Math.min(totalPages, from + maxPages - 1); p += 1) {
-    const body = (pages[p - 1] ?? '').trim();
-    const block = `\n--- page ${p} ---\n${body}`;
-    if (used + block.length > opts.maxChars && chunks.length > 0) break;
+    const page = (pages[p - 1] ?? '').trim();
+    const body = p === from ? page.slice(offset) : page;
+    const remaining = opts.maxChars - used;
+    const heading = `${chunks.length > 0 ? '\n\n' : ''}--- page ${p} ---\n`;
+    if (chunks.length > 0 && heading.length + body.length > remaining) break;
+    const prefix = heading.length < remaining ? heading : '';
+    const visible = body.slice(0, remaining - prefix.length);
+    const block = `${prefix}${visible}`;
     chunks.push(block);
     used += block.length;
     last = p;
+    if (visible.length < body.length) {
+      nextOffset = offset + visible.length;
+      break;
+    }
   }
 
-  const truncated = last < totalPages;
+  const truncated = nextOffset !== undefined || last < totalPages;
   return {
-    text: chunks.join('\n').trim(),
+    text: chunks.join(''),
     format: 'pdf',
     totalPages,
     pageRange: [from, Math.max(from, last)],
     totalChars,
     truncated,
-    note: truncated
+    note: nextOffset !== undefined
+      ? `Call again with fromPage=${last} and charOffset=${nextOffset} to continue this page.`
+      : truncated
       ? `Showing pages ${from}-${last} of ${totalPages}. Call again with fromPage=${last + 1} for the next window.`
       : undefined,
   };
@@ -188,7 +288,7 @@ async function extractPdf(filePath: string, opts: ExtractOptions & { maxChars: n
 /** Applies a character window to a flat string. */
 function windowText(
   full: string,
-  format: 'html' | 'text',
+  format: 'html' | 'text' | OfficeFormat,
   maxChars: number,
   offset: number,
 ): ExtractResult {
@@ -295,17 +395,23 @@ function safeChar(code: number): string {
 export function extractEmbeddedFiles(html: string): Array<{ url: string; label?: string }> {
   const out: Array<{ url: string; label?: string }> = [];
   const seen = new Set<string>();
-  const pattern = /(?:href|src)\s*=\s*["']([^"']*\/bbcswebdav\/[^"']+)["']/gi;
+  const pattern = /\b(?:href|src)\s*=\s*(["'])(\/?bbcswebdav\/[^"']+)\1/gi;
   let m: RegExpExecArray | null;
   while ((m = pattern.exec(html)) !== null) {
-    const raw = m[1];
+    const raw = m[2];
     if (!raw) continue;
-    // Reject absolute URLs: only instance-relative paths are trustworthy here.
-    if (/^https?:\/\//i.test(raw)) continue;
-    const url = raw.startsWith('/') ? raw : `/${raw}`;
+    const path = new URL(decodeEntities(raw), 'https://blackboard.invalid');
+    if (!path.pathname.startsWith('/bbcswebdav/')) continue;
+    const url = `${path.pathname}${path.search}`;
     if (seen.has(url)) continue;
     seen.add(url);
     out.push({ url });
   }
   return out;
+}
+
+if (!isMainThread && workerData?.task === 'blackboard-file-extraction') {
+  void extractLocal(workerData as FileExtractionRequest)
+    .catch(() => unavailable('Extraction failed. Open the downloaded file locally.'))
+    .then((result) => parentPort?.postMessage(result));
 }

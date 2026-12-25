@@ -1,6 +1,6 @@
 import { CookieJar, Cookie } from 'tough-cookie';
 import { z } from 'zod';
-import { readSecret, writeSecret, purgeSecret, storedMtimeMs } from './store.js';
+import { readSecret, writeSecret, purgeSecret, storedRevision } from './store.js';
 import { notAuthenticated, BlackboardError } from '../lib/errors.js';
 import { log, redact } from '../lib/logger.js';
 
@@ -25,6 +25,7 @@ export const StoredSessionSchema = z.object({
   /** User-Agent captured alongside the cookies; reused so fingerprints match. */
   userAgent: z.string().optional(),
   capturedAt: z.string(),
+  lastVerifiedRenewalAt: z.iso.datetime().optional(),
   /**
    * Identity-provider hosts seen in Blackboard's own SSO redirect chain.
    * Pinned so silent refresh knows where it is allowed to send cookies.
@@ -56,24 +57,22 @@ export class Session {
     public user: StoredSession['user'],
     /** IdP hosts this session is permitted to re-authenticate through. */
     public idpHosts: string[] = [],
+    public lastVerifiedRenewalAt: string | null = null,
   ) {}
 
-  /**
-   * Modified-time of the stored file as of our last read or write. A newer one
-   * means another process (a fresh `auth login`, a sibling's renewal) wrote it.
-   */
-  private storedMtimeMs = 0;
+  // A newly imported login is unbound. Once loaded or persisted, the session
+  // must follow the stored file, including logout and account changes.
+  private revision?: string;
 
   static async load(): Promise<Session> {
-    // Stat before reading: a write landing in between then looks newer than we
-    // hold, and is re-checked, rather than being silently skipped.
-    const mtime = storedMtimeMs();
+    const revision = storedRevision();
+    if (!revision) throw notAuthenticated();
     const raw = await readSecret<unknown>();
     if (!raw) throw notAuthenticated();
     const parsed = StoredSessionSchema.safeParse(raw);
     if (!parsed.success) {
       throw new BlackboardError('NOT_AUTHENTICATED', 'Stored session has an unrecognised shape.', {
-        hint: 'Run `blackboard-mcp auth logout --purge`, then sign in again.',
+        hint: 'Run `blackboard-mcp-community auth logout --purge`, then sign in again.',
         detail: parsed.error.flatten(),
       });
     }
@@ -87,8 +86,10 @@ export class Session {
       new Date(s.capturedAt),
       s.user,
       s.idpHosts ?? [],
+      s.lastVerifiedRenewalAt ?? null,
     );
-    session.storedMtimeMs = mtime;
+    if (storedRevision() !== revision) throw notAuthenticated();
+    session.revision = revision;
     return session;
   }
 
@@ -208,6 +209,7 @@ export class Session {
   }
 
   async cookieHeader(url: string): Promise<string> {
+    await this.adoptIfNewer();
     return this.jar.getCookieString(url);
   }
 
@@ -255,34 +257,51 @@ export class Session {
    * using (and re-persisting) the dead one it started with.
    */
   async adoptIfNewer(): Promise<boolean> {
-    const mtime = storedMtimeMs();
-    if (mtime <= this.storedMtimeMs) return false;
-
-    let fresh: Session | null;
-    try {
-      fresh = await Session.tryLoad();
-    } catch (err) {
-      log.debug('Could not re-read the stored session', (err as Error).message);
-      return false;
+    if (this.revision === undefined) return false;
+    const revision = storedRevision();
+    if (revision === this.revision) return false;
+    if (!revision) {
+      this.jar = new CookieJar();
+      this.xsrfToken = undefined;
+      this.idpHosts = [];
+      throw notAuthenticated();
     }
-    this.storedMtimeMs = mtime;
-    if (!fresh || fresh.baseUrl !== this.baseUrl) return false;
-    if (fresh.capturedAt.getTime() <= this.capturedAt.getTime()) return false;
 
+    const fresh = await Session.load();
+    if (fresh.baseUrl !== this.baseUrl || (this.user?.id && fresh.user?.id !== this.user.id)) {
+      throw new BlackboardError('NOT_AUTHENTICATED', 'Stored session belongs to another campus or account.');
+    }
+    if (fresh.capturedAt.getTime() < this.capturedAt.getTime()) {
+      throw new BlackboardError('NOT_AUTHENTICATED', 'Stored session was replaced by an older login.');
+    }
+    this.revision = fresh.revision;
     this.jar = fresh.jar;
     this.xsrfToken = fresh.xsrfToken;
     this.capturedAt = fresh.capturedAt;
     this.user = fresh.user ?? this.user;
     this.idpHosts = fresh.idpHosts;
+    this.lastVerifiedRenewalAt = fresh.lastVerifiedRenewalAt;
     log.info('Picked up a newer stored session', { capturedAt: fresh.capturedAt.toISOString() });
     return true;
   }
 
-  async persist(): Promise<void> {
+  // Parallel HTTP responses can update the same jar. Take the snapshot and
+  // read the current revision only after the previous write has settled.
+  private pendingWrite = Promise.resolve();
+
+  persist(): Promise<void> {
+    const write = this.pendingWrite.then(() => this.persistCurrent());
+    // Keep a failed operation visible to its caller without poisoning the queue.
+    this.pendingWrite = write.catch(() => {});
+    return write;
+  }
+
+  private async persistCurrent(): Promise<void> {
     // Never overwrite a newer sign-in made elsewhere with what we hold. This
     // process may have been running since before the user signed in again.
     if (await this.adoptIfNewer()) return;
 
+    const expected = this.revision;
     const payload: StoredSession = {
       version: 1,
       baseUrl: this.baseUrl,
@@ -290,11 +309,11 @@ export class Session {
       xsrfToken: this.xsrfToken,
       userAgent: this.userAgent,
       capturedAt: this.capturedAt.toISOString(),
+      lastVerifiedRenewalAt: this.lastVerifiedRenewalAt ?? undefined,
       user: this.user,
       idpHosts: this.idpHosts,
     };
-    await writeSecret(payload);
-    this.storedMtimeMs = storedMtimeMs();
+    this.revision = await writeSecret(payload, expected);
   }
 
   get ageHours(): number {
