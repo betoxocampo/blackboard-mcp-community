@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 test('offline consumer handles replay and lost acknowledgements (synthetic)', t => {
-  const cwd = fileURLToPath(new URL('../examples/blackboard-aceptacion/', import.meta.url));
+  const cwd = fileURLToPath(new URL('./blackboard-aceptacion/', import.meta.url));
   const result = spawnSync('python3', ['-E', '-s', '-B', '-m', 'unittest', '-v', 'test_consumidor'], {
     cwd, encoding: 'utf8', timeout: 60_000,
   });

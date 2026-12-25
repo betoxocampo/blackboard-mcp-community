@@ -2,7 +2,7 @@
 
 Este ejemplo ensaya la recuperación de un consumidor después de un fallo, con lotes y un receptor inventados. No abre conexiones ni modifica Blackboard. **No es un cliente de `bb_daily_summary`.** El [servidor](../../src/tools/daily.ts) devuelve marcas ISO con zona horaria para `since`/`nextSince` y secciones con `{status, items, omitted}`. Si el resumen es parcial o no está disponible, `nextSince` es nulo. Este modelo usa enteros, listas de elementos fuera de `sections`, estados simplificados y una señal `complete` ficticia. El caso `fallo` incluye a propósito un cursor no fiable. No conectes la CLI a respuestas o cuentas reales.
 
-Desde `examples/blackboard-aceptacion`, con Python 3.10 o posterior y SQLite de la biblioteca estándar, ejecuta la suite o inicia una secuencia manual en una carpeta nueva dentro del ejemplo. El corte simulado termina con el código 75: es intencional, continúa con `estado`.
+Desde `test/blackboard-aceptacion`, con Python 3.10 o posterior y SQLite de la biblioteca estándar, ejecuta la suite o inicia una secuencia manual en una carpeta nueva dentro del ejemplo. El corte simulado termina con el código 75: es intencional, continúa con `estado`.
 
 ```sh
 python3 -B -m unittest -v test_consumidor
