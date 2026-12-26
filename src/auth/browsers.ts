@@ -504,8 +504,8 @@ export async function discoverInstances(
         hosts.set(host, (hosts.get(host) ?? false) || isBbRouter);
       }
       for (const [host, hasBbRouter] of hosts) out.push({ profile, host, hasBbRouter });
-    } catch (err) {
-      log.debug(`Could not scan ${profile.label}`, String(err));
+    } catch {
+      log.debug('Browser profile unavailable');
     }
   }
 

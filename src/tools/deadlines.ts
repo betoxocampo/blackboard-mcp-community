@@ -1,9 +1,8 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
-  getClient, guard, text, table, when, clip, section, relativeDue, dateWindow,
+  getClient, guard, text, table, when, clip, relativeDue, dateWindow,
 } from './helpers.js';
-import { courseLabel } from '../client/index.js';
 
 export function registerDeadlineTools(server: McpServer): void {
   server.registerTool(
@@ -11,7 +10,7 @@ export function registerDeadlineTools(server: McpServer): void {
     {
       title: 'What is due on Blackboard',
       description:
-        'The student to-do list: everything overdue, due today, and coming up, across all courses, in one call. Items already submitted (awaiting grade) are listed separately from genuinely overdue work, so the overdue section only contains items that still need doing. This is the right tool for "what do I have due?", "am I behind?", or "what should I work on?". Grouped by urgency and sorted by date.',
+        'The student to-do list: everything overdue, due today, and coming up, across all courses, in one call. Items already submitted (awaiting grade) are listed separately. An overdue date alone cannot prove that work is missing. This is the right tool for "what do I have due?", "am I behind?", or "what should I work on?". Grouped by urgency and sorted by date.',
       inputSchema: {
         days: z
           .number()
@@ -74,7 +73,7 @@ export function registerDeadlineTools(server: McpServer): void {
 
       return text(
         [
-          '# Blackboard to-do',
+          '# Blackboard to-do (UTC). Confirm overdue submissions individually before acting.',
           '',
           `Window: ${when(since)} to ${when(until)}`,
           overdue.length ? `\n## Overdue (${overdue.length})\n\n${table(overdue)}` : '',

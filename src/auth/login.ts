@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline';
 import { execFile } from 'node:child_process';
 import { platform } from 'node:os';
 import { Session, DEFAULT_USER_AGENT } from './session.js';
-import { saveConfig, normaliseBaseUrl, loadConfigOrNull, type Config } from '../config.js';
+import { ConfigSchema, saveConfig, normaliseBaseUrl, loadConfigOrNull, type Config } from '../config.js';
 import { BlackboardError } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
 import { HttpClient } from '../client/http.js';
@@ -178,7 +178,7 @@ export async function loginFromBrowser(
 
   for (const candidate of candidates) {
     const baseUrl = normaliseBaseUrl(candidate.host);
-    log.debug(`Trying ${baseUrl} from ${candidate.profile.label}`);
+    log.debug('Trying browser profile');
 
     // Ask Blackboard which provider it federates to, rather than guessing.
     // An unauthenticated probe names the host exactly, so only that provider's
@@ -189,7 +189,7 @@ export async function loginFromBrowser(
       .catch(() => [] as string[]);
     const idpHosts = discovered.length > 0 ? discovered : IDP_COOKIE_HOSTS;
     if (discovered.length > 0) {
-      log.info(`Identity provider for ${candidate.host}: ${discovered.join(', ')}`);
+      log.info('Identity provider identified');
     } else {
       log.debug('Provider probe found nothing; falling back to the known-provider list');
     }
@@ -203,7 +203,7 @@ export async function loginFromBrowser(
       continue;
     }
 
-    const config = saveConfig({ baseUrl });
+    const config = ConfigSchema.parse({ baseUrl });
     let refreshed = false;
 
     // Verify against the live API. A cookie in the jar proves nothing about
@@ -232,6 +232,7 @@ export async function loginFromBrowser(
       continue;
     }
 
+    saveConfig({baseUrl});
     session.user = { id: user.id, userName: user.userName, displayName: displayName(user) };
     await session.persist();
 
@@ -241,9 +242,9 @@ export async function loginFromBrowser(
     let canAutoRefresh = false;
     try {
       const verify = await refreshSession(session, { force: true });
-      canAutoRefresh = verify.ok;
+      canAutoRefresh = verify.ok && !verify.adopted;
       if (!verify.ok) {
-        log.warn(`Renewal check failed: ${verify.reason ?? 'unknown'}`);
+        log.warn('Renewal check failed');
         // The forced walk set the session cookies aside; the working session is
         // untouched on failure, so re-probe to be certain it still functions.
         if (!(await probe(session, config))) {
@@ -251,10 +252,10 @@ export async function loginFromBrowser(
           continue;
         }
       }
-    } catch (err) {
-      log.debug('Renewal check errored', (err as Error).message);
+    } catch {
+      log.debug('Renewal check failed');
     }
-    log.info(`Signed in as ${displayName(user)} on ${baseUrl} (from ${candidate.profile.label})`);
+    log.info('Signed in');
 
     return {
       user,
@@ -275,13 +276,14 @@ export async function loginFromBrowser(
 async function probe(session: Session, config: Config): Promise<BbUser | null> {
   try {
     const http = new HttpClient(session, config);
-    return await http.json<BbUser>({
+    const me = await http.json<BbUser>({
       path: expand('self'),
       query: { expand: 'systemRoles,insRoles' },
-      retries: 0,
+      retries: 0, allowRefresh: false,
     });
-  } catch (err) {
-    log.debug('Session probe failed', (err as Error).message);
+    return me?.id && (!session.user?.id || session.user.id === me.id) ? me : null;
+  } catch {
+    log.debug('Session probe failed');
     return null;
   }
 }
@@ -326,7 +328,7 @@ export async function login(
       };
     } catch (err) {
       const be = err instanceof BlackboardError ? err : undefined;
-      log.warn(`Browser import unavailable: ${be?.message ?? String(err)}`);
+      log.warn('Browser import unavailable');
       process.stderr.write(
         `\nCould not import a session from your browser:\n  ${be?.message ?? String(err)}\n${
           be?.hint ? `  ${be.hint}\n` : ''
@@ -403,14 +405,14 @@ export async function login(
 
   // Validate against the live instance before persisting: storing a session
   // that does not work just moves the failure to the first tool call.
-  const config = saveConfig({ ...(existing ?? {}), baseUrl });
+  const config = ConfigSchema.parse({ ...existing, baseUrl });
   const http = new HttpClient(session, config);
   let user: BbUser;
   try {
     user = await http.json<BbUser>({
       path: expand('self'),
       query: { expand: 'systemRoles,insRoles' },
-      retries: 0,
+      retries: 0, allowRefresh: false,
     });
   } catch (err) {
     const be = err instanceof BlackboardError ? err : undefined;
@@ -429,9 +431,11 @@ export async function login(
     );
   }
 
+  if (!user?.id) throw new BlackboardError('NOT_AUTHENTICATED','Account identity unavailable.');
+  saveConfig({baseUrl});
   session.user = { id: user.id, userName: user.userName, displayName: displayName(user) };
   await session.persist();
-  log.info(`Signed in as ${displayName(user)} on ${baseUrl}`);
+  log.info('Signed in');
 
   return { user, baseUrl, source: 'paste', canAutoRefresh: false };
 }

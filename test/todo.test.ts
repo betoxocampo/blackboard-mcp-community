@@ -37,7 +37,7 @@ describe('listTodo windowing', () => {
   const DAY = 86_400_000;
 
   /** Records every to-do request; `respond` builds the reply for one window. */
-  function recorder(respond: (q: { since: string; until: string }) => unknown = () => ({})) {
+  function recorder(respond: (q: { since: string; until: string }) => unknown = () => ({futureDueItems: []})) {
     const windows: Array<{ since: string; until: string }> = [];
     const http = {
       session: { persist: async () => {} },
@@ -69,6 +69,11 @@ describe('listTodo windowing', () => {
     for (let i = 1; i < windows.length; i += 1) {
       assert.equal(windows[i]?.since, windows[i - 1]?.until, 'no gaps between windows');
     }
+  });
+
+  test('a missing set of buckets cannot prove there is no work', async () => {
+    const { client } = recorder(() => ({}));
+    await assert.rejects(client.listTodo({since:'2026-10-01T00:00:00Z', until:'2026-10-02T00:00:00Z'}), {code:'UPSTREAM'});
   });
 
   test('sends a window within the cap unchanged, in one request', async () => {

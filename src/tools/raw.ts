@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { getClient, guard, text, table, clip } from './helpers.js';
+import { getClient, guard, text, table } from './helpers.js';
 import { BlackboardError } from '../lib/errors.js';
 import { DEFAULT_ENDPOINTS, loadEndpoints } from '../client/endpoints.js';
 
@@ -32,7 +32,7 @@ function assertAllowedPath(path: string): void {
   const normalised = path.startsWith('/') ? path : `/${path}`;
   // Reject traversal before prefix matching, so "/learn/api/v1/../.." cannot
   // escape the allowlist.
-  if (normalised.includes('..')) {
+  if (normalised.includes('..') || /\\|%(?:25|2e|2f|5c)/i.test(normalised.split('?')[0]!)) {
     throw new BlackboardError('BAD_INPUT', 'Path traversal is not permitted.');
   }
   if (!ALLOWED_PREFIXES.some((p) => normalised.startsWith(p))) {
@@ -54,14 +54,13 @@ export function registerRawTools(server: McpServer): void {
           .string()
           .describe('Instance-relative API path, e.g. "/learn/api/v1/courses/_12345_1/groups".'),
         method: z
-          .enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+          .enum(['GET'])
           .optional()
-          .describe('Default GET. Anything else needs writes enabled.'),
+          .describe('Only GET is available.'),
         query: z
           .record(z.string(), z.string())
           .optional()
           .describe('Query parameters as a flat object.'),
-        body: z.unknown().optional().describe('JSON request body for non-GET methods.'),
         maxChars: z
           .number()
           .int()
@@ -74,6 +73,7 @@ export function registerRawTools(server: McpServer): void {
     },
     guard('bb_raw_request', async (args) => {
       assertAllowedPath(args.path);
+      if (args.method && args.method !== 'GET') throw new BlackboardError('FORBIDDEN','Generic writes are disabled. Use reviewed actions.');
       const client = await getClient();
       const method = args.method ?? 'GET';
 
@@ -81,8 +81,6 @@ export function registerRawTools(server: McpServer): void {
         method,
         path: args.path,
         query: args.query,
-        body: args.body,
-        headers: method === 'GET' ? undefined : { 'Content-Type': 'application/json;charset=UTF-8' },
         allowNotFound: true,
       });
 
@@ -131,6 +129,7 @@ export function registerRawTools(server: McpServer): void {
     guard('bb_batch_request', async ({ paths, maxChars }) => {
       const client = await getClient();
       for (const p of paths) {
+        assertAllowedPath('/learn/api/'+p.replace(/^\//,''));
         if (p.includes('..') || /^https?:\/\//i.test(p)) {
           throw new BlackboardError('BAD_INPUT', `Invalid batch path: ${p}`, {
             hint: 'Use version-relative paths like "v1/users/me".',

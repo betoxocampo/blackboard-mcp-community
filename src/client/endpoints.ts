@@ -253,11 +253,11 @@ export function loadEndpoints(): EndpointMap {
       for (const [op, template] of Object.entries(profile.overrides ?? {})) {
         if (op in map && typeof template === 'string') {
           map[op as OperationName] = template;
-          log.debug(`Endpoint override: ${op} -> ${template}`);
+          log.debug('Endpoint override');
         }
       }
-    } catch (err) {
-      log.warn(`Ignoring unreadable endpoint profile at ${file}`, String(err));
+    } catch {
+      log.warn('Ignoring unreadable endpoint profile');
     }
   }
   cached = map;
@@ -274,7 +274,7 @@ export function expand(op: OperationName, params: Record<string, string> = {}): 
   const template = loadEndpoints()[op];
   return template.replace(/\{(\w+)\}/g, (_, key: string) => {
     const value = params[key];
-    if (value === undefined) {
+    if (value === undefined || !value || value === '.' || value === '..') {
       throw new Error(`Endpoint "${op}" needs a "${key}" parameter (template: ${template})`);
     }
     // Blackboard ids look like `_12345_1` and must survive verbatim; encodeURIComponent

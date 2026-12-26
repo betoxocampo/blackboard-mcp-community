@@ -1,4 +1,4 @@
-import { isAcademicProfile } from '../config.js';
+import { academicActionsEnabled } from '../config.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { BlackboardClient } from '../client/index.js';
 import { expand } from '../client/endpoints.js';
@@ -72,6 +72,8 @@ export async function readHealthStatus(loadClient: () => Promise<BlackboardClien
   const manual = observed?.interactiveLoginRequired === true ||
     probeErrors.some((code) => ['NOT_AUTHENTICATED', 'ACCOUNT_MISMATCH', 'ACCOUNT_UNVERIFIED'].includes(code));
   return {
+    process: 'alive', tunnel: 'not_probed', permissions: 'check_per_resource',
+    renewal: observed?.lastVerifiedRenewalAt ? 'verified_previously' : 'not_demonstrated',
     status, startedAt, checkedAt: new Date().toISOString(), availability, authentication, ttlSeconds,
     lastSuccessfulQueryAt: observed?.lastSuccessfulQueryAt ?? null,
     lastVerifiedRenewalAt: observed?.lastVerifiedRenewalAt ?? null,
@@ -79,7 +81,7 @@ export async function readHealthStatus(loadClient: () => Promise<BlackboardClien
     probeErrors,
     manualLoginRequired: authentication === 'reauth_required' ? (manual ? true : null) : false,
     nextAction: authentication === 'reauth_required'
-      ? 'Check session renewal. If Blackboard requires interactive sign-in, reimport an authorized browser session on Debian.'
+      ? 'Check session renewal. If Blackboard requires interactive sign-in, reimport an authorized browser session on the host.'
       : null,
   };
 }
@@ -91,7 +93,7 @@ export function registerHealthTools(server: McpServer, version: string): void {
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, async () => {
-    const report = { version, academicActions: isAcademicProfile() && process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS === '1', ...(await readHealthStatus()) };
+    const report = { version, academicActions: academicActionsEnabled(), ...(await readHealthStatus()) };
     return { structuredContent: report, content: [{ type: 'text', text: JSON.stringify(report) }] };
   });
 }

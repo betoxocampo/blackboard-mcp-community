@@ -1,9 +1,12 @@
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { stateDir } from '../lib/paths.js';
 import { CookieJar } from 'tough-cookie';
 import { Session, extractXsrf } from './session.js';
 import { expand } from '../client/endpoints.js';
 import type { BbUser } from '../client/types.js';
 import { isAcademicProfile } from '../config.js';
-import { BlackboardError } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
 
 /**
@@ -29,7 +32,7 @@ import { log } from '../lib/logger.js';
  * single provider.
  */
 
-const MAX_HOPS = 40;
+const MAX_HOPS = 18;
 
 /** Cookies whose presence means Blackboard considers us signed in. */
 const SESSION_COOKIES = ['BbRouter', 'JSESSIONID'];
@@ -43,6 +46,8 @@ export interface RefreshResult {
   /** Set when the IdP demanded interactive sign-in. */
   needsInteractiveLogin?: boolean;
   reason?: string;
+  retryAt?: number;
+  adopted?: boolean;
 }
 
 /**
@@ -56,7 +61,38 @@ export async function refreshSession(
   session: Session,
   opts: { force?: boolean } = {},
 ): Promise<RefreshResult> {
-  await session.adoptIfNewer();
+  if (!session.stored) return walk(session, opts);
+  if (await session.adoptIfNewer()) return {ok:true,adopted:true,hops:[],hostsSeen:[]};
+  // Dedicated SQLite writer lock. The OS releases it on crash. No cookie,
+  // origin, or account is written to this coordination file.
+  const db = new DatabaseSync(join(stateDir(),'renewal.sqlite'));
+  const deadline = performance.now()+45_000;
+  try {
+    for (;;) {
+      try { db.exec('BEGIN IMMEDIATE'); break; }
+      catch (error) {
+        if ((error as {errcode?:number}).errcode!==5 || performance.now()>=deadline) throw error;
+        await delay(100);
+      }
+    }
+    if (await session.adoptIfNewer()) return {ok:true,adopted:true,hops:[],hostsSeen:[]};
+    db.exec('CREATE TABLE IF NOT EXISTS cooldown (capture INTEGER, untilMs INTEGER, manual INTEGER)');
+    const capture = session.capturedAt.getTime();
+    const paused = db.prepare('SELECT * FROM cooldown WHERE capture=?').get(capture);
+    if (paused && (paused.manual || Number(paused.untilMs)>Date.now())) {
+      return {ok:false,hops:[],hostsSeen:[],needsInteractiveLogin:!!paused.manual,reason:'renewal paused'};
+    }
+    const result = await walk(session,opts);
+    db.exec('DELETE FROM cooldown');
+    if (!result.ok) db.prepare('INSERT INTO cooldown VALUES (?,?,?)')
+      .run(capture,Math.max(result.retryAt??0,Date.now()+30_000),Number(!!result.needsInteractiveLogin));
+    db.exec('COMMIT');
+    return result;
+  } finally { db.close(); }
+}
+
+async function walk(session: Session, opts: {force?:boolean}): Promise<RefreshResult> {
+  const deadline=AbortSignal.timeout(45_000);
   const origin = new URL(session.baseUrl);
   const baseHost = origin.hostname;
   const hops: string[] = [];
@@ -70,6 +106,7 @@ export async function refreshSession(
 
   // Work on a copy so a failed refresh cannot corrupt a still-usable session.
   const originalJar = session.jar;
+  const originalFingerprint = await sessionCookieFingerprint(originalJar, session.baseUrl);
   const jar = await cloneJar(originalJar);
 
   // `force` walks the full provider chain even when the current session would
@@ -86,9 +123,10 @@ export async function refreshSession(
 
   for (let hop = 0; hop < MAX_HOPS; hop += 1) {
     const target = new URL(url);
+    if (deadline.aborted) return fail(hops,hostsSeen,'renewal time limit reached');
     hostsSeen.add(target.hostname);
 
-    if (target.username || target.password ||
+    if (target.username || target.password || (target.hostname !== baseHost && target.port) ||
         (target.hostname === baseHost ? target.origin !== origin.origin : target.protocol !== 'https:') ||
         !isAllowedHost(target.hostname, baseHost, session.idpHosts)) {
       return fail(hops, hostsSeen, `refusing to send cookies to ${target.hostname}`);
@@ -127,9 +165,9 @@ export async function refreshSession(
       res = await fetch(url, {
         method,
         headers,
-        body,
+        ...(method === 'POST' ? {body} : {}),
         redirect: 'manual',
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.any([deadline,AbortSignal.timeout(15_000)]),
       });
     } catch (err) {
       return fail(hops, hostsSeen, `network error at ${target.hostname}: ${(err as Error).message}`);
@@ -151,6 +189,11 @@ export async function refreshSession(
       continue;
     }
 
+    if (res.status===429 || res.status===503) {
+      const value = res.headers.get('retry-after') ?? '';
+      const until = /^\d+$/.test(value) ? Date.now()+Number(value)*1000 : Date.parse(value);
+      return { ...fail(hops,hostsSeen,'provider temporarily unavailable'), retryAt: Number.isFinite(until)?until:undefined };
+    }
     if (!res.ok) {
       return fail(hops, hostsSeen, `HTTP ${res.status} at ${target.hostname}${target.pathname}`);
     }
@@ -163,7 +206,8 @@ export async function refreshSession(
     }
 
     // ── did the IdP demand a real sign-in? ──
-    if (needsInteractiveLogin(html, target.hostname, baseHost)) {
+    if (needsInteractiveLogin(html, target.hostname, baseHost) ||
+        /<input\b[^>]*(?:autocomplete=["']one-time-code|name=["'](?:captcha|otp|mfa|passcode)["'])/i.test(html)) {
       return {
         ok: false,
         hops,
@@ -177,10 +221,17 @@ export async function refreshSession(
     const form = parseAutoSubmitForm(html, url);
     if (form) {
       const destination = new URL(form.action);
-      log.debug(`SSO handoff: POST ${destination.hostname}${destination.pathname}`, { fields: [...form.fields.keys()] });
+      if ((form.fields.has('SAMLResponse') || form.fields.has('id_token') || form.fields.has('wresult')) &&
+          destination.origin!==origin.origin) return fail(hops,hostsSeen,'unexpected assertion destination');
+      log.debug('SSO handoff');
       url = form.action;
       method = form.method;
       body = new URLSearchParams([...form.fields.entries()]);
+      if(method==='GET'){
+        body.forEach((v,k)=>destination.searchParams.set(k,v));
+        url=destination.href;
+        body=undefined;
+      }
       continue;
     }
 
@@ -212,7 +263,7 @@ export async function refreshSession(
     // ── back on Blackboard with a new session? ──
     if (target.hostname === baseHost) {
       const after = await sessionCookieFingerprint(jar, session.baseUrl);
-      if (after && after !== before) {
+      if (after && after !== before && after !== originalFingerprint) {
         if (session.jar !== originalJar || await session.adoptIfNewer()) {
           return fail(hops, hostsSeen, 'a newer sign-in arrived during renewal');
         }
@@ -224,7 +275,8 @@ export async function refreshSession(
             needsInteractiveLogin: true,
           };
         }
-        if (!await sessionCookieFingerprint(jar, session.baseUrl)) {
+        const verified = await sessionCookieFingerprint(jar, session.baseUrl);
+        if (!verified || verified === originalFingerprint) {
           return fail(hops, hostsSeen, 'Blackboard removed the session cookie during verification');
         }
         if (session.jar !== originalJar || await session.adoptIfNewer()) {
@@ -312,7 +364,7 @@ async function verifyRenewedIdentity(session: Session, jar: CookieJar, hops: str
 }
 
 function fail(hops: string[], hostsSeen: Set<string>, reason: string): RefreshResult {
-  log.debug(`Silent refresh failed: ${reason}`);
+  log.debug('Silent refresh failed');
   return { ok: false, hops, hostsSeen: [...hostsSeen], reason };
 }
 
@@ -327,7 +379,7 @@ function fail(hops: string[], hostsSeen: Set<string>, reason: string): RefreshRe
  */
 function isAllowedHost(host: string, baseHost: string, pinned: string[] | undefined): boolean {
   if (host === baseHost) return true;
-  if (pinned?.includes(host)) return true;
+  if (pinned?.length) return pinned.includes(host);
   return KNOWN_IDP_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`));
 }
 
@@ -579,8 +631,8 @@ export async function discoverIdpHosts(
         },
         signal: AbortSignal.timeout(15_000),
       });
-    } catch (err) {
-      log.debug(`IdP probe stopped at ${target.hostname}`, (err as Error).message);
+    } catch {
+      log.debug('Provider probe stopped');
       break;
     }
 
@@ -593,7 +645,7 @@ export async function discoverIdpHosts(
     url = new URL(loc, url).toString();
   }
 
-  log.debug('Discovered identity provider hosts', [...hosts]);
+  log.debug('Discovered identity provider');
   return { hosts: [...hosts], hops };
 }
 

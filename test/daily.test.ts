@@ -325,3 +325,36 @@ test('a server-limited activity stream preserves observed items without advancin
   assert.ok(result.issues.some(({ source, code }) => source === 'activity' && code === 'ACTIVITY_FEED_LIMIT'));
   assert.equal(result.nextSince, null);
 });
+
+test('summary continues advancing batch pages without trusting a returned URL',async()=>{
+  const pages:number[]=[];
+  const {client}=fixture({
+    async batch<T>(requests:BatchRequest[]) {
+      return requests.map(r=>{
+        const url=new URL('/learn/api/'+r.relativeUrl,'https://campus.example.invalid');
+        if(!url.pathname.endsWith('/announcements')) return {status:200,body:{results:[]} as T};
+        assert.equal(url.searchParams.has('foreign'),false);
+        const offset=Number(url.searchParams.get('offset'));
+        pages.push(offset);
+        return {status:200,body:{results:[{id:'notice'+offset,title:'Notice',createdDate:recent}],
+          paging:{nextPage:offset===0?url.pathname+'?offset=1&foreign=1':''}} as T};
+      });
+    },
+  });
+  const result=await buildDailySummary(client,{},now);
+  assert.deepEqual(pages,[0,1]);
+  assert.equal(result.sections.announcements.status,'ok');
+  assert.equal(result.sections.announcements.items.length,2);
+});
+
+test('an inaccessible deadline window preserves the rest and holds nextSince',async()=>{
+  const {client}=fixture({async listTodo(options){
+    options.onGap?.('FORBIDDEN');
+    return [{_courseId:course.id,title:'One available task',dueDate:recent,_bucket:'dueToday'}];
+  }});
+  const out=await buildDailySummary(client,{},now);
+  assert.equal(out.sections.datedAssignments.items.length,1);
+  assert.equal(out.sections.datedAssignments.status,'partial');
+  assert.equal(out.sections.datedAssignments.access,'denied_in_part_or_full');
+  assert.equal(out.nextSince,null);
+});

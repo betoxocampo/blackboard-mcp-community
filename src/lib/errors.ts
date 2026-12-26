@@ -12,6 +12,7 @@ export type ErrorCode =
   | 'RATE_LIMITED'
   | 'UPSTREAM'
   | 'NETWORK'
+  | 'CANCELLED'
   | 'BAD_INPUT'
   | 'UNSUPPORTED'
   | 'INTERNAL';

@@ -130,7 +130,7 @@ export async function fetchExternalDocument(
   }
 
   const url = doc.exportUrl(format);
-  log.debug(`Fetching external document (no credentials): ${url}`);
+  log.debug('Fetching external document');
 
   let res: Response;
   try {

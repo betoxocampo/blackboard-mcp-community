@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
-import { rmSync, readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
+import { rmSync, readFileSync, writeFileSync, existsSync, lstatSync } from 'node:fs';
 import { platform } from 'node:os';
 import { keyfilePath, stateDir, ensureDir } from './paths.js';
 import { log } from './logger.js';
@@ -26,6 +26,7 @@ export async function resolveKey(): Promise<Buffer> {
   const fromOs = await readFromOsKeychain();
   if (fromOs) return fromOs;
 
+  if (existsSync(keyfilePath())) return readOrCreateKeyfile();
   const generated = randomBytes(32);
   if (await writeToOsKeychain(generated)) return generated;
 
@@ -67,10 +68,12 @@ async function writeToOsKeychain(key: Buffer): Promise<boolean> {
       return true;
     }
     if (platform() === 'linux') {
-      await run('secret-tool', [
+      const pending = run('secret-tool', [
         'store', '--label=Blackboard MCP session key',
         'service', SERVICE, 'account', ACCOUNT,
-      ], { input: hex, timeout: 5000 } as never);
+      ], { timeout: 5000 });
+      pending.child.stdin?.on('error', () => {}).end(hex);
+      await pending;
       log.debug('Stored session key in Secret Service');
       return true;
     }
@@ -83,13 +86,18 @@ async function writeToOsKeychain(key: Buffer): Promise<boolean> {
 function readOrCreateKeyfile(): Buffer {
   const path = keyfilePath();
   if (existsSync(path)) {
+    if (!lstatSync(path).isFile()) throw new Error('Unexpected local key file');
     const hex = readFileSync(path, 'utf8').trim();
-    if (hex.length === 64) return Buffer.from(hex, 'hex');
+    if (/^[\da-f]{64}$/i.test(hex)) return Buffer.from(hex, 'hex');
+    throw new Error('Invalid local key file');
   }
   ensureDir(stateDir());
   const key = randomBytes(32);
-  writeFileSync(path, key.toString('hex'), { mode: 0o600 });
-  chmodSync(path, 0o600);
+  try { writeFileSync(path, key.toString('hex'), { mode: 0o600, flag:'wx' }); }
+  catch(error) {
+    if((error as NodeJS.ErrnoException).code==='EEXIST') return readOrCreateKeyfile();
+    throw error;
+  }
   return key;
 }
 

@@ -26,6 +26,7 @@ test('missing or unrecognised profiles cannot grant generic write access', (t) =
   assert.equal(isAcademicProfile(), true);
   assert.equal(loadConfigOrNull()?.allowWrites, false);
   process.env.BLACKBOARD_MCP_PROFILE = 'typo';
+  process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS = '1';
   assert.equal(isAcademicProfile(), true);
   assert.equal(loadConfigOrNull()?.allowWrites, false);
 });

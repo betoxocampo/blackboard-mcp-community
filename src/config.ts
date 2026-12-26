@@ -5,7 +5,10 @@ import { BlackboardError } from './lib/errors.js';
 
 export const ConfigSchema = z.object({
   /** Origin of the Blackboard instance, e.g. "https://blackboard.example.edu". */
-  baseUrl: z.string().url(),
+  baseUrl: z.string().url().refine(value=>{
+    const u=URL.parse(value);
+    return u?.protocol==='https:' && u.origin===value;
+  },'Use the exact HTTPS origin.'),
   /** Human label shown in tool output; defaults to the hostname. */
   label: z.string().optional(),
   /** Cap on rows returned by list tools before pagination kicks in. */
@@ -24,6 +27,11 @@ export type Config = z.infer<typeof ConfigSchema>;
 
 export function isAcademicProfile(): boolean {
   return process.env.BLACKBOARD_MCP_PROFILE !== 'standard';
+}
+
+export function academicActionsEnabled() {
+  return (!process.env.BLACKBOARD_MCP_PROFILE || process.env.BLACKBOARD_MCP_PROFILE === 'academic') &&
+    process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS === '1';
 }
 
 /** Env overrides win over the config file, so CI and per-client setups stay declarative. */
@@ -54,7 +62,7 @@ export function normaliseBaseUrl(input: string): string {
       hint: 'Pass the origin only, e.g. https://blackboard.your-university.edu',
     });
   }
-  if (url.protocol !== 'https:' && url.hostname !== 'localhost') {
+  if (url.username || url.password || url.protocol !== 'https:') {
     throw new BlackboardError('BAD_INPUT', 'Blackboard URL must use https.', {
       hint: 'Session cookies are only sent over TLS; plain http would leak them.',
     });
@@ -67,7 +75,7 @@ export function loadConfigOrNull(): Config | null {
   const raw = existsSync(file)
     ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
     : {};
-  const merged = { ...raw, ...envOverrides(), ...(isAcademicProfile() ? { allowWrites: process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS === '1' } : {}) };
+  const merged = { ...raw, ...envOverrides(), ...(isAcademicProfile() ? { allowWrites: academicActionsEnabled() } : {}) };
   if (!merged.baseUrl) return null;
   const parsed = ConfigSchema.safeParse(merged);
   if (!parsed.success) {

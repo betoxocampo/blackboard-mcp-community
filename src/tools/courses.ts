@@ -72,9 +72,9 @@ export function registerCourseTools(server: McpServer): void {
         );
       }
       const rows: Array<Record<string, string | number | undefined>> = [
-        { field: 'instance', value: session.baseUrl },
+        { field: 'last verified renewal', value: session.lastVerifiedRenewalAt ?? 'not demonstrated' },
         { field: 'captured', value: `${when(session.capturedAt.toISOString())} (${session.ageHours.toFixed(1)}h ago)` },
-        { field: 'cookies', value: (await session.cookieNames()).join(', ') },
+        { field: 'SSO material', value: await session.canAutoRefresh() ? 'present (not proof of renewal)' : 'unavailable' },
         { field: 'xsrf token', value: session.xsrfToken ? 'present' : 'absent' },
         { field: 'writes', value: config.allowWrites ? 'enabled' : 'disabled (read-only)' },
       ];
@@ -152,7 +152,7 @@ export function registerCourseTools(server: McpServer): void {
           code: m.course?.displayId ?? m.course?.courseId,
           term: m.course?.term?.name,
           role: roleLabel(m),
-          available: m.course?.isAvailable === false ? 'no' : 'yes',
+          available: m.course?.isAvailable === false ? 'no' : m.course?.isAvailable === true ? 'yes' : 'unknown',
           lastAccess: when(m.lastAccessDate),
         })),
       );

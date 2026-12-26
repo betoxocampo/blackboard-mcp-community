@@ -5,13 +5,13 @@ import { discoverProfiles, discoverInstances } from './auth/browsers.js';
 import { refreshSession } from './auth/saml.js';
 import { importHar } from './auth/har.js';
 import { Session, logout } from './auth/session.js';
-import { loadConfigOrNull, saveConfig, normaliseBaseUrl } from './config.js';
-import { BlackboardClient, displayName, courseLabel } from './client/index.js';
+import { loadConfigOrNull } from './config.js';
+import { BlackboardClient, courseLabel } from './client/index.js';
 import { HttpClient } from './client/http.js';
 import { expand, loadEndpoints, DEFAULT_ENDPOINTS } from './client/endpoints.js';
 import { toBlackboardError } from './lib/errors.js';
 import { setLogLevel, type LogLevel } from './lib/logger.js';
-import { stateDir, downloadDir } from './lib/paths.js';
+
 import { fmtBytes } from './lib/files.js';
 import { install, CLIENTS, type ClientId } from './install.js';
 
@@ -169,27 +169,14 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         paste: flags.paste === true,
         profile: typeof flags.profile === 'string' ? flags.profile : undefined,
       });
-      const { user, baseUrl } = result;
       out('');
-      out(`Signed in as ${displayName(user)} (${user.userName ?? user.id})`);
-      out(`Instance:    ${baseUrl}`);
+      out('Account verified.');
       out(`Imported by: ${result.source === 'browser' ? 'browser (automatic)' : 'manual paste'}`);
       if (result.refreshed) {
         out('             (the browser session had expired and was renewed silently)');
       }
-      out(`Session:     ${stateDir()}/session.enc (encrypted, mode 0600)`);
-      out('');
-      if (result.canAutoRefresh) {
-        out('Auto-refresh: ENABLED. Identity-provider cookies were captured, so this');
-        out('              session will renew itself without asking you again.');
-      } else {
-        out('Auto-refresh: unavailable. This session has no identity-provider cookies,');
-        out('              so it will need a manual sign-in when it expires in a few');
-        out('              hours. Run `blackboard-mcp-community auth login` without --paste to');
-        out('              enable automatic renewal.');
-      }
-      out('');
-      out('Next: `blackboard-mcp-community install` to register with your MCP client.');
+      out(result.canAutoRefresh ? 'Silent renewal verified during login. Future access remains subject to SSO policy.'
+        : 'Silent renewal unverified. Interactive sign-in may be needed after expiry.');
       return 0;
     }
 
@@ -200,21 +187,17 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         out('Not signed in. Run `blackboard-mcp-community auth login`.');
         return 1;
       }
-      out(`Instance:  ${session.baseUrl}`);
-      out(`User:      ${session.user?.displayName ?? '(unknown)'} ${session.user?.userName ? `(${session.user.userName})` : ''}`);
+      out('Last verified renewal: ' + (session.lastVerifiedRenewalAt ?? 'not demonstrated'));
       out(`Captured:  ${session.capturedAt.toISOString()} (${session.ageHours.toFixed(1)}h ago)`);
-      out(`Cookies:   ${(await session.cookieNames()).join(', ')}`);
-      out(`XSRF:      ${session.xsrfToken ? 'present' : 'absent'}`);
       out(`Writes:    ${config.allowWrites ? 'ENABLED' : 'read-only'}`);
-      out(`Downloads: ${config.downloadDir}`);
       out(`Auto-refresh: ${await autoRefreshSummary(session)}`);
 
       try {
         const client = await BlackboardClient.create();
         const secs = await client.sessionSecondsRemaining();
         out(`Expires:   ${secs > 0 ? `in ${Math.round(secs / 60)} min` : 'EXPIRED'}`);
-        const me = await client.whoami();
-        out(`Live check: OK. ${displayName(me)}`);
+        await client.whoami();
+        out('Live check succeeded.');
         return secs > 0 ? 0 : 1;
       } catch (err) {
         out(`Live check: FAILED. ${toBlackboardError(err).describe()}`);
@@ -253,16 +236,17 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         out('Not signed in. Run `blackboard-mcp-community auth login`.');
         return 1;
       }
-      out(`Replaying the SSO chain for ${session.baseUrl}...`);
-      const result = await refreshSession(session);
-      out('');
-      for (const hop of result.hops) out(`  ${hop}`);
-      out('');
+      out('Checking SSO renewal...');
+      const result = await refreshSession(session, {force:true});
+      if (result.adopted) {
+        out('Picked up a newer stored session. This check did not verify renewal.');
+        return 1;
+      }
       if (result.ok) {
         out('Session renewed. No sign-in needed.');
         return 0;
       }
-      out(`Renewal failed: ${result.reason ?? 'unknown'}`);
+      out('Renewal could not be verified.');
       if (result.needsInteractiveLogin) {
         out('');
         out('Your identity provider wants a real sign-in. Open Blackboard in your');
@@ -294,9 +278,7 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
  * there hides the problem until the session expires.
  */
 async function autoRefreshSummary(session: Session): Promise<string> {
-  if (session.idpHosts.length === 0) return 'unavailable (no identity-provider cookies)';
-  if (await session.canAutoRefresh()) return `enabled via ${session.idpHosts.join(', ')}`;
-  return `UNAVAILABLE. No cookies stored for ${session.idpHosts.join(', ')}; run \`blackboard-mcp-community auth login\``;
+  return await session.canAutoRefresh() ? 'provider material present, renewal not guaranteed' : 'provider material unavailable';
 }
 
 async function harImportCommand(file: string | undefined, flags: Flags): Promise<number> {
@@ -366,8 +348,7 @@ async function doctorCommand(): Promise<number> {
   out('');
   out('Environment');
   ok('node', process.version);
-  ok('state dir', stateDir());
-  ok('download dir', downloadDir());
+
 
   out('');
   out('Configuration');
@@ -375,7 +356,7 @@ async function doctorCommand(): Promise<number> {
   if (!config) {
     bad('config', 'no instance configured. Run `blackboard-mcp-community auth login`');
   } else {
-    ok('instance', config.baseUrl);
+    ok('instance', 'configured');
     ok('page size', String(config.pageSize));
     ok('max download', fmtBytes(config.maxDownloadBytes));
     if (config.allowWrites) warn('writes', 'ENABLED: tools may modify Blackboard state');
@@ -402,17 +383,17 @@ async function doctorCommand(): Promise<number> {
     bad('session', 'none stored. Run `blackboard-mcp-community auth login`');
   } else {
     ok('captured', `${session.capturedAt.toISOString()} (${session.ageHours.toFixed(1)}h ago)`);
-    ok('cookies', (await session.cookieNames()).join(', '));
+    ok('stored session', 'present');
     if (!session.xsrfToken) warn('xsrf token', 'absent: write operations will likely fail');
     else ok('xsrf token', 'present');
-    if (await session.canAutoRefresh()) ok('auto-refresh', `via ${session.idpHosts.join(', ')}`);
+    if (await session.canAutoRefresh()) ok('provider material', 'present, renewal not guaranteed');
     else warn('auto-refresh', 'unavailable: the session will expire in a few hours. Run `blackboard-mcp-community auth login`');
     if (config && session.baseUrl !== config.baseUrl) {
-      bad('instance match', `session is for ${session.baseUrl}, config says ${config.baseUrl}`);
+      bad('instance match','different instance');
     }
   }
 
-  if (config && session) {
+  if (config && session && config.baseUrl === session.baseUrl) {
     out('');
     out('Connectivity');
     try {
@@ -422,7 +403,8 @@ async function doctorCommand(): Promise<number> {
         path: expand('self'),
         retries: 0,
       });
-      ok('users/me', `${me.userName ?? me.id} (${Date.now() - started}ms)`);
+      if (!me.id || me.id !== session.user?.id) throw new Error('Unverified identity');
+      ok('users/me', 'verified in '+(Date.now()-started)+'ms');
 
       const client = new BlackboardClient(http, config);
       const secs = await client.sessionSecondsRemaining().catch(() => -1);

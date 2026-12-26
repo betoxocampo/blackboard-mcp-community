@@ -1,4 +1,7 @@
-import { Session } from '../auth/session.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { operation, checkSignal } from '../lib/operation.js';
+import { expand } from './endpoints.js';
+import { Session, extractXsrf } from '../auth/session.js';
 import { refreshSession } from '../auth/saml.js';
 import { isAcademicProfile, type Config } from '../config.js';
 import { BlackboardError, sessionExpired, toBlackboardError } from '../lib/errors.js';
@@ -70,8 +73,12 @@ export class HttpClient {
   /** Serialises requests lightly so we never hammer the tenant. */
   private inFlight = 0;
   private readonly maxConcurrent = 4;
-  private minIntervalMs = 120;
-  private lastStart = 0;
+  private readonly starts: number[] = [];
+  private blockedUntil = 0;
+  private epoch = 0;
+
+  get generation() { return this.epoch; }
+  invalidate() { this.epoch++; }
 
   /**
    * De-duplicates concurrent renewal attempts.
@@ -105,6 +112,7 @@ export class HttpClient {
 
   async adoptStoredSession(): Promise<boolean> {
     if (!await this.session.adoptIfNewer()) return false;
+    this.invalidate();
     this.interactiveLoginRequired = false;
     this.refreshFailures = 0;
     this.nextRefreshAt = 0;
@@ -147,8 +155,15 @@ export class HttpClient {
 
     if (this.interactiveLoginRequired || Date.now() < this.nextRefreshAt) return false;
 
-    const result = await refreshSession(this.session, { force: true });
+    let result;
+    try {
+      result = await refreshSession(this.session, { force: true });
+    } catch (error) {
+      this.nextRefreshAt = Date.now() + 30_000;
+      throw error;
+    }
     if (result.ok) {
+      this.invalidate();
       this.refreshFailures = 0;
       this.nextRefreshAt = 0;
       return true;
@@ -156,10 +171,10 @@ export class HttpClient {
 
     this.refreshFailures += 1;
     this.interactiveLoginRequired = result.needsInteractiveLogin === true;
-    log.warn(`Silent session renewal failed: ${result.reason ?? 'unknown'}`);
+    log.warn('Silent session renewal failed', { interactive: this.interactiveLoginRequired });
     // Explicit interactive sign-in stays blocked until a new session is adopted.
     const delay = Math.min(30_000 * 2 ** (this.refreshFailures - 1), 10 * 60_000);
-    this.nextRefreshAt = Date.now() + delay;
+    this.nextRefreshAt = Math.max(Date.now() + delay,result.retryAt ?? 0);
     return false;
   }
 
@@ -178,7 +193,8 @@ export class HttpClient {
     const url = /^https?:\/\//i.test(path)
       ? new URL(path)
       : new URL(path.startsWith('/') ? path : `/${path}`, this.session.baseUrl);
-    if (isAcademicProfile() && (url.protocol !== 'https:' || url.username || url.password)) {
+    if (url.protocol !== 'https:' || url.username || url.password ||
+        (url.hostname === new URL(this.session.baseUrl).hostname && url.origin !== this.session.baseUrl)) {
       throw new BlackboardError('BAD_INPUT', 'The requested URL must use HTTPS without embedded credentials.');
     }
     if (!this.allowedHost(url.hostname)) {
@@ -192,20 +208,29 @@ export class HttpClient {
     return url;
   }
 
-  /** Applies a concurrency cap and a minimum inter-request gap. */
+  // Recheck both limits after every wait. Sleeping contenders cannot reserve
+  // the same slot. Permit short bursts, then pace at roughly the original 8/s.
   private async throttle<T>(fn: () => Promise<T>): Promise<T> {
-    while (this.inFlight >= this.maxConcurrent) {
-      await new Promise((r) => setTimeout(r, 25));
+    const signal = operation.getStore()?.signal;
+    for (;;) {
+      checkSignal(signal);
+      const now = Date.now();
+      while (this.starts.length && this.starts[0]! <= now - 1080) this.starts.shift();
+      const wait = Math.max(this.blockedUntil - now, this.starts.length >= 9 ? this.starts[0]! + 1080 - now : 0);
+      if (wait > 5000) throw new BlackboardError('RATE_LIMITED', 'Retry after ' + new Date(this.blockedUntil).toISOString());
+      if (wait <= 0 && this.inFlight < this.maxConcurrent) break;
+      await delay(wait || 10, undefined, { signal });
     }
-    const gap = this.minIntervalMs - (Date.now() - this.lastStart);
-    if (gap > 0) await new Promise((r) => setTimeout(r, gap));
-    this.inFlight += 1;
-    this.lastStart = Date.now();
-    try {
-      return await fn();
-    } finally {
-      this.inFlight -= 1;
-    }
+    this.inFlight++;
+    this.starts.push(Date.now());
+    try { return await fn(); } finally { this.inFlight--; }
+  }
+
+  private defer(header: string | null) {
+    const now = Date.now();
+    const until = header && /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header ?? '');
+    this.blockedUntil = Math.max(this.blockedUntil,
+      Number.isFinite(until) && until <= 8.64e15 ? until : now + 1000);
   }
 
   request(opts: RequestOptions): Promise<RawResponse> {
@@ -214,21 +239,33 @@ export class HttpClient {
 
   private async readWithRetry<T>(opts: RequestOptions, read: (response: RawResponse) => Promise<T>): Promise<T> {
     // Never replay a mutation, including after a timeout or session renewal.
-    if (isAcademicProfile() && !opts.forceAllowWrite && !['GET','HEAD'].includes((opts.method ?? 'GET').toUpperCase())) {
+    const method = (opts.method ?? 'GET').toUpperCase();
+    const safeBatch = method === 'PUT' && opts.path === expand('batch') && Array.isArray(opts.body) &&
+      opts.body.length <= 20 && opts.body.every(r => r?.method === 'GET' && /^v\d+\//.test(r.relativeUrl) && !r.relativeUrl.includes('..'));
+    const safeStream = method === 'POST' && opts.path === expand('stream') &&
+      (opts.body as { retrieveOnly?: boolean })?.retrieveOnly === true;
+    if (opts.forceAllowWrite && !safeBatch && !safeStream) throw new BlackboardError('FORBIDDEN', 'Unsupported read operation.');
+    if (!opts.forceAllowWrite && !['GET','HEAD'].includes(method)) {
+      this.invalidate();
       opts = { ...opts, retries: 0, allowRefresh: false };
     }
-    const retries = opts.retries ?? DEFAULT_RETRIES;
+    const retries = Math.max(0, Math.min(3, opts.retries ?? DEFAULT_RETRIES));
     let lastError: BlackboardError | undefined;
 
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       if (attempt > 0) {
         const backoff = Math.min(2 ** attempt * 400, 5_000) + Math.random() * 200;
         log.debug(`Retrying Blackboard request in ${Math.round(backoff)}ms`, { attempt });
-        await new Promise((r) => setTimeout(r, backoff));
+        await delay(backoff, undefined, { signal: operation.getStore()?.signal });
       }
+      let jar = this.session.jar;
       try {
-        return await this.throttle(async () => read(await this.attempt(opts)));
+        return await this.throttle(async () => {
+          jar = this.session.jar;
+          return read(await this.attempt(opts));
+        });
       } catch (err) {
+        checkSignal();
         const be = requestError(err);
         lastError = be;
 
@@ -236,7 +273,7 @@ export class HttpClient {
         // institution's SSO chain, then retry the request once.
         if (be.code === 'SESSION_EXPIRED' && opts.allowRefresh !== false) {
           try {
-            if (await this.tryRefresh()) {
+            if (jar !== this.session.jar || await this.tryRefresh()) {
               log.info('Session renewed; retrying Blackboard request');
               return await this.throttle(async () => read(await this.attempt(opts)));
             }
@@ -247,7 +284,9 @@ export class HttpClient {
         }
 
         // Other auth failures and client errors will not fix themselves.
-        if (!['RATE_LIMITED', 'UPSTREAM', 'NETWORK'].includes(be.code)) throw this.observeError(be);
+        if ((be.status !== undefined && be.status < 500 && be.status !== 429) ||
+            (this.blockedUntil - Date.now() > 5000) ||
+            !['RATE_LIMITED', 'UPSTREAM', 'NETWORK'].includes(be.code)) throw this.observeError(be);
       }
     }
     throw this.observeError(toBlackboardError(lastError));
@@ -263,7 +302,9 @@ export class HttpClient {
       });
     }
 
-    const sendSession = !isAcademicProfile() || url.origin === this.session.baseUrl;
+    const sendSession = url.origin === this.session.baseUrl;
+    if (sendSession) await this.adoptStoredSession();
+    const jar = this.session.jar;
     if (!sendSession && method !== 'GET' && method !== 'HEAD') {
       throw new BlackboardError('FORBIDDEN', 'Requests outside the Blackboard origin are limited to file reads.');
     }
@@ -300,7 +341,9 @@ export class HttpClient {
       }
     }
 
-    const signal = AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const caller = operation.getStore()?.signal;
+    const signal = caller ? AbortSignal.any([timeout, caller]) : timeout;
 
     let res: Response;
     try {
@@ -321,7 +364,8 @@ export class HttpClient {
       throw requestError(err);
     }
 
-    if (sendSession) await this.absorbCookies(res, url.toString());
+    if (sendSession && !opts.forceAllowWrite && method!=='GET' && method!=='HEAD') this.invalidate();
+    if (sendSession && res.ok && jar === this.session.jar) await this.absorbCookies(res, url.toString());
 
     // Manual redirect handling so we can re-authorise cookies per hop and
     // notice when we are being bounced to an SSO login page.
@@ -330,7 +374,7 @@ export class HttpClient {
       if (location) {
         const next = new URL(location, url);
         if (this.looksLikeLogin(next.pathname + next.search)) throw sessionExpired();
-        if (isAcademicProfile() && !opts.forceAllowWrite && method !== 'GET' && method !== 'HEAD') {
+        if (method !== 'GET' && method !== 'HEAD') {
           throw new BlackboardError('UPSTREAM', 'Write redirected. Verify in Blackboard before taking further action.');
         }
         if ((opts.retries ?? DEFAULT_RETRIES) >= 0) {
@@ -338,6 +382,7 @@ export class HttpClient {
           return this.attempt({
             ...opts,
             path: next.toString(),
+            query: undefined,
             // A 303/302 after a POST becomes a GET, per fetch semantics.
             method: res.status === 303 || res.status === 302 ? 'GET' : method,
             body: res.status === 303 || res.status === 302 ? undefined : opts.body,
@@ -351,8 +396,8 @@ export class HttpClient {
 
     if (res.status === 401 || res.status === 403) {
       // Blackboard uses 403 both for "expired" and for genuine permission gaps.
-      const text = await res.clone().text().catch(() => '');
-      if (/session|login|authenticat/i.test(text) || res.status === 401) throw sessionExpired();
+      const text = await res.text().catch(() => '');
+      if (/session (?:has )?expired|not authenticated|sign in required|login required/i.test(text) || this.looksLikeLogin(text) || res.status === 401) throw sessionExpired();
       throw new BlackboardError('FORBIDDEN', `Access denied for ${url.pathname}.`, {
         status: res.status,
         hint: 'Your account may not have permission for this course or resource.',
@@ -366,22 +411,22 @@ export class HttpClient {
     }
 
     if (res.status === 429) {
-      const retryAfter = Number(res.headers.get('retry-after') ?? '0');
-      if (retryAfter > 0) this.minIntervalMs = Math.min(retryAfter * 1000, 5_000);
+      this.defer(res.headers.get('retry-after'));
       throw new BlackboardError('RATE_LIMITED', 'Blackboard is rate limiting this session.', {
         status: 429,
-        hint: 'Requests are being retried with backoff. Reduce concurrent tool calls if this persists.',
+        hint: 'Wait until '+new Date(this.blockedUntil).toISOString()+' or later before retrying.',
       });
     }
 
     if (res.status >= 500) {
+      if (res.headers.has('retry-after')) this.defer(res.headers.get('retry-after'));
       throw new BlackboardError('UPSTREAM', `Blackboard returned ${res.status} for ${url.pathname}.`, {
         status: res.status,
       });
     }
 
     if (!res.ok) {
-      const text = await res.clone().text().catch(() => '');
+      const text = await res.text().catch(() => '');
       throw new BlackboardError('UPSTREAM', `Unexpected ${res.status} for ${url.pathname}.`, {
         status: res.status,
         detail: text.slice(0, 400),
@@ -402,7 +447,8 @@ export class HttpClient {
     for (const raw of setCookies) {
       await this.session.jar.setCookie(raw, url, { ignoreError: true });
     }
-    await this.session.persist();
+    this.session.xsrfToken = await extractXsrf(this.session.jar, this.session.baseUrl);
+    if (this.session.user?.id) await this.session.persist();
   }
 
   async json<T>(opts: RequestOptions): Promise<T> {

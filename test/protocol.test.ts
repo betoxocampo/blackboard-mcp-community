@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, dirname } from 'node:path';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -37,25 +37,41 @@ async function rpc(requests: Array<Record<string, unknown>>, profile = 'standard
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  let stdout = '';
+  const ids = new Set(requests.flatMap(r => typeof r.id === 'number' ? [r.id] : []));
+  const responses: RpcResponse[] = [];
+  let buffer = '';
   child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (c: string) => {
-    stdout += c;
-  });
-
-  for (const req of requests) {
-    child.stdin.write(`${JSON.stringify(req)}\n`);
+  try {
+    await new Promise<void>((resolve,reject) => {
+      const timer = setTimeout(() => reject(new Error('MCP response timeout')), 15_000);
+      child.once('error', reject);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        if (ids.size) reject(new Error('MCP exited before responding'));
+      });
+      child.stdout.on('data', chunk => {
+        buffer += chunk;
+        const lines = buffer.split('\n');
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const response = JSON.parse(line) as RpcResponse;
+          responses.push(response);
+          if (response.id !== undefined) ids.delete(response.id);
+        }
+        if (!ids.size) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      for (const req of requests) child.stdin.write(JSON.stringify(req)+'\n');
+    });
+    return responses;
+  } finally {
+    child.stdin.end();
+    child.kill('SIGTERM');
+    rmSync(home,{recursive:true,force:true});
   }
-
-  // Give the server a moment to answer, then close the stream.
-  await new Promise((r) => setTimeout(r, 2500));
-  child.stdin.end();
-  child.kill('SIGTERM');
-
-  return stdout
-    .split('\n')
-    .filter((l) => l.trim().startsWith('{'))
-    .map((l) => JSON.parse(l) as RpcResponse);
 }
 
 const initialize = {

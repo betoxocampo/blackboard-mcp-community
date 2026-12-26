@@ -22,7 +22,7 @@ export interface DownloadResult {
 }
 
 /** Control chars plus the characters that are unsafe on any of the three platforms. */
-const UNSAFE = /[\u0000-\u001f<>:"/\\|?*]/g;
+const UNSAFE = /[\p{Cc}<>:"/\\|?*]/gu;
 
 /**
  * Makes an untrusted, server-supplied filename safe to write.
