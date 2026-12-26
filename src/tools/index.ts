@@ -1,3 +1,4 @@
+import { registerReports } from '../reports/index.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { isAcademicProfile } from '../config.js';
 import { registerCourseTools } from './courses.js';
@@ -21,6 +22,7 @@ export function registerAllTools(server: McpServer): void {
   registerCommsTools(server);
   registerMessageTools(server);
   registerDailyTools(server);
+  registerReports(server);
   if (restricted) registerActions(server);
   else registerRawTools(server);
 }
