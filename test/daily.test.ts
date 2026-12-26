@@ -358,3 +358,17 @@ test('an inaccessible deadline window preserves the rest and holds nextSince',as
   assert.equal(out.sections.datedAssignments.access,'denied_in_part_or_full');
   assert.equal(out.nextSince,null);
 });
+
+test('the optional preview consumes the actual student summary without opening threads', async () => {
+  const { previewNotion } = await import('../dist/adapters/notion-preview.js');
+  const { client, urls } = fixture();
+  const summary = await buildDailySummary(client, {}, now);
+  const reads = urls.length;
+  const result = previewNotion(summary, {
+    enabled: true, scope: 'synthetic_scope_a', destination: { complete: true, rows: [] },
+  });
+  assert.equal(result.status, 'preview');
+  assert.ok(result.items.some(row => row.fields.kind === 'announcements'));
+  assert.ok(result.items.some(row => row.fields.kind === 'datedAssignments'));
+  assert.equal(urls.length, reads);
+});

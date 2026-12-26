@@ -19,6 +19,8 @@ try {
   execFileSync('tar', ['-xzf', join(work, manifest.filename), '-C', work]);
   const root = join(work, 'package');
   symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir');
+  const adapter = await import(pathToFileURL(join(root, meta.exports['./notion-preview'].import)).href);
+  assert.equal(adapter.previewNotion({}).status, 'disabled');
   const cli = join(root, meta.bin[meta.name]);
   const preload = join(work, 'synthetic.mjs');
   writeFileSync(

@@ -2,7 +2,7 @@
 
 Servidor MCP por stdio para estudiantes de Blackboard Learn Ultra. Reúne el trabajo de varios cursos, muestra la procedencia de cada consulta y mantiene las acciones desactivadas por defecto. Es una adaptación de [felipedias-ie/blackboard-mcp](https://github.com/felipedias-ie/blackboard-mcp) bajo la [licencia MIT original](LICENSE).
 
-[English guide](guide/english.md) · [Instalación y reversión](guide/operacion.md) · [Catálogo](guide/catalog.md) · [54 consultas con ejemplos](guide/matrix.md) · [Cobertura y límites](guide/coverage.md) · [Resultados](guide/validation.md)
+[English guide](guide/english.md) · [Instalación y reversión](guide/operacion.md) · [Catálogo](guide/catalog.md) · [54 consultas con ejemplos](guide/matrix.md) · [Cobertura y límites](guide/coverage.md) · [Resultados](guide/validation.md) · [Vista previa opcional para Notion](guide/notion.md)
 
 ## Qué preguntar
 
