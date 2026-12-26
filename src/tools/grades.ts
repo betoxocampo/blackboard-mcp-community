@@ -1,3 +1,4 @@
+import { note } from '../lib/operation.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getClient, guard, text, table, when, clip, section, relativeDue } from './helpers.js';
@@ -11,12 +12,13 @@ import { fmtBytes } from '../lib/files.js';
 
 /** Best display string for a grade cell, across the several shapes it takes. */
 function gradeText(g: BbGrade, possible: number | undefined): string {
-  const score = g.effectiveScore ?? g.manualScore ?? g.displayGrade?.score;
+  if (g.isCorrupt || g.column?.gradesReleased === false) return 'unavailable';
+  const score = g.effectiveScore ?? g.displayGrade?.score ?? (g.column?.gradesReleased ? g.manualScore : undefined);
   const max = possible ?? g.pointsPossible ?? g.displayGrade?.possible;
   if (g.isExempt) return 'exempt';
   if (score === undefined) {
     if (g.status === 'NEEDS_GRADING') return 'awaiting grade';
-    return g.displayGrade?.text ?? g.manualGrade ?? '-';
+    return g.displayGrade?.text ?? (g.column?.gradesReleased ? g.manualGrade : undefined) ?? '-';
   }
   const pct = max ? ` (${Math.round((score / max) * 100)}%)` : '';
   return max !== undefined ? `${score}/${max}${pct}` : String(score);
@@ -101,7 +103,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
           const col = g.column ?? (g.columnId ? byId.get(g.columnId) : undefined);
           return {
             item: clip(columnName(col) || g.columnId, 50),
-            grade: gradeText(g, col?.possible),
+            grade: gradeText({ ...g, column: col }, col?.possible),
             status: g.status ?? g.submissionStatus?.status,
             due: col?.dueDate ? `${when(col.dueDate)} (${relativeDue(col.dueDate)})` : undefined,
             columnId: g.columnId,
@@ -117,13 +119,13 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
           .map((c) => ({
             item: clip(columnName(c), 50),
             grade: '-',
-            status: 'no submission',
+            status: 'no grade row',
             due: c.dueDate ? `${when(c.dueDate)} (${relativeDue(c.dueDate)})` : undefined,
             columnId: c.id,
             viewed: undefined,
           }));
 
-        const final = await client.getFinalGradeColumn(args.courseId).catch(() => null);
+        const final = await client.getFinalGradeColumn(args.courseId).catch(err=>{ note('final column',err); return null; });
         const finalNote = final
           ? `\n**Final grade column:** ${columnName(final)}${
               final.possible ? ` (out of ${final.possible})` : ''
@@ -162,11 +164,15 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
         const courseId = memberships[i]?.course?.id ?? memberships[i]?.courseId ?? '?';
         const label = labels.get(courseId) ?? courseId;
         const status = res.status ?? res.code ?? 200;
-        if (status >= 400 || !res.body) {
+        if (status >= 300 || !Array.isArray(res.body?.results)) {
           failures.push(`${label} (HTTP ${status})`);
           return;
         }
-        for (const g of res.body.results ?? []) {
+        if (res.body.paging?.nextPage) note('grades', 'LIMIT');
+        for (const g of res.body.results) {
+          if ((g.userId && g.userId !== userId) || (g.courseId && g.courseId !== courseId)) {
+            note('grades','INVALID_OWNER'); continue;
+          }
           const col = g.column;
           const grade = gradeText(g, col?.possible);
           if (args.gradedOnly && (grade === '-' || grade === 'awaiting grade')) continue;
@@ -214,18 +220,18 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
         client.getColumnGrades(courseId, columnId),
       ]);
 
-      const grade = grades[0];
+      const grade = grades[0] && { ...grades[0], column };
 
       // The schema turns the raw score into the grade the student actually sees.
       let schema: BbGradeSchema | undefined;
       if (column.gradingSchemaId) {
         schema = await client
           .getGradeSchema(courseId, column.gradingSchemaId)
-          .catch(() => undefined);
+          .catch(error => { note('grading schema', error); return undefined; });
       }
       const letter = letterGrade(
         schema,
-        grade?.effectiveScore ?? grade?.manualScore ?? grade?.displayGrade?.score,
+        column.gradesReleased === false || grade?.isCorrupt || grade?.isExempt ? undefined : grade?.effectiveScore ?? grade?.displayGrade?.score,
         column.possible,
       );
       const head = table([
@@ -282,7 +288,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
                 table([
                   { field: 'submitted', value: when(a.attemptDate) },
                   { field: 'status', value: a.status },
-                  { field: 'grade', value: a.displayGrade?.score },
+                  { field: 'grade', value: column.gradesReleased === false ? undefined : a.displayGrade?.score },
                   { field: 'graded', value: when(a.attemptLastGradedDate) },
                   { field: 'exempt', value: a.exempt ? 'yes' : undefined },
                   {
@@ -296,12 +302,12 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
                   { field: 'receipt', value: a.attemptReceipt?.receiptId },
                 ]),
                 submitted ? `\n**Submitted text:**\n\n${clip(submitted, 2000)}` : '',
-                feedback ? `\n**Instructor feedback:**\n\n${clip(feedback, 2000)}` : '',
+                feedback && column.gradesReleased !== false ? `\n**Instructor feedback:**\n\n${clip(feedback, 2000)}` : '',
                 files.length ? `\n_Use \`bb_download_submission\` with attemptId=${id} to fetch the files._` : '',
               ].join('\n'),
             );
           } catch (err) {
-            blocks.push(`### Attempt ${id}\n\n_Could not read: ${(err as Error).message}_`);
+            blocks.push(`### Attempt ${id}\n\n_Could not read: ${note('attempt', err)}_`);
           }
         }
 
@@ -312,8 +318,8 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
           // fact submitted. Ask the authoritative source instead.
           const status = await client
             .getSubmissionStatus(courseId, columnId)
-            .catch(() => ({ submitted: false }) as Awaited<ReturnType<typeof client.getSubmissionStatus>>);
-          attemptsBody = status.submitted
+            .catch(err => { note('submission', err); return { submitted: null } as Awaited<ReturnType<typeof client.getSubmissionStatus>>; });
+          attemptsBody = status.submitted === null ? '_Submission unverified. Check Blackboard._' : status.submitted
             ? table([
                 { field: 'submitted', value: 'yes' },
                 { field: 'attemptId', value: status.attemptId },
@@ -344,8 +350,8 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
             })),
           );
         }
-      } catch {
-        /* not configured on this column */
+      } catch (error) {
+        note('submission services',error);
       }
 
       // Full attempt history, which the grade record alone does not give.
@@ -363,7 +369,8 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
               })),
             );
           }
-        } catch {
+        } catch (error) {
+          note('attempt history',error);
           /* history unavailable */
         }
       }
@@ -415,16 +422,20 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
         const m = memberships[i]!;
         const label = courseLabel(m.course);
         const status = res.status ?? res.code ?? 200;
-        if (status >= 400 || !res.body) {
+        if (status >= 300 || !Array.isArray(res.body?.results)) {
           return { course: clip(label, 34), graded: '-', total: '-', average: `HTTP ${status}` };
         }
-        const items = res.body.results ?? [];
+        if (res.body.paging?.nextPage) note('grades', 'LIMIT');
+        const items = res.body.results;
         let earned = 0;
         let possible = 0;
         let graded = 0;
         for (const g of items) {
-          if (g.isExempt || g.isCalculatedColumnGrade) continue;
-          const score = g.effectiveScore ?? g.manualScore ?? g.displayGrade?.score;
+          if ((g.userId && g.userId !== userId) || (g.courseId && g.courseId !== (m.course?.id ?? m.courseId))) {
+            note('grades','INVALID_OWNER'); continue;
+          }
+          if (g.isExempt || g.isCalculatedColumnGrade || g.isCorrupt || g.column?.gradesReleased === false) continue;
+          const score = g.effectiveScore ?? g.displayGrade?.score ?? (g.column?.gradesReleased ? g.manualScore : undefined);
           const max = g.column?.possible ?? g.pointsPossible;
           if (score === undefined || !max) continue;
           earned += score;
@@ -529,7 +540,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
 
       // Refuse to walk over existing work unless told to. An accidental
       // resubmission can replace a real submission with worse content.
-      const existing = await client.getColumnGrades(args.courseId, args.columnId).catch(() => []);
+      const existing = await client.getColumnGrades(args.courseId, args.columnId);
       const prior = existing[0];
       const alreadySubmitted =
         prior?.status === 'GRADED' ||
@@ -597,6 +608,9 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
     },
     guard('bb_review_quiz_attempt', async (args) => {
       const client = await getClient();
+      const attempt = await client.getAttempt(args.courseId, args.attemptId);
+      if (!/^(GRADED|COMPLETED)$/.test(attempt.status ?? '') || attempt.id !== args.attemptId)
+        throw new BlackboardError('FORBIDDEN','Only a completed, released attempt can be reviewed.');
       const graded = await client.listAttemptAnswerGrades(args.courseId, args.attemptId);
 
       if (graded.length === 0) {
@@ -630,9 +644,9 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
 
       // The tenant decides what a student may see after submitting. Honour it
       // rather than implying the data is missing.
-      const first = rows[0]?.questionAttempt;
-      const scoresHidden = first?.isScoreVisible === false;
-      const answersHidden = first?.isCorrectAnswersVisible === false;
+      const scoresHidden = rows.some(r => r.questionAttempt?.isResultVisible !== true || r.questionAttempt?.isScoreVisible !== true ||
+        r.points === undefined || r.questionAttempt.question?.points === undefined);
+      const answersHidden = rows.some(r => r.questionAttempt?.isCorrectAnswersVisible !== true);
 
       let truncated = false;
       const keep = (v: string | undefined, max: number): string => {
@@ -645,7 +659,8 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
         const qa = r.questionAttempt;
         const q = qa?.question;
         const n = qa?.visibleQuestionNumber ?? from + i;
-        const given = qa?.givenAnswer;
+        if (qa?.isResultVisible !== true) return 'Question ' + n + ' results unavailable.';
+        const given = qa.givenAnswer;
 
         // A multipleanswer question returns booleans aligned with the options.
         let chosen = '';
@@ -688,7 +703,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
         }
         parts.push('', `**Your answer:** ${chosen}`);
 
-        const fb = qa?.isFeedbackVisible === false
+        const fb = qa?.isFeedbackVisible !== true || scoresHidden || answersHidden
           ? undefined
           : (r.points ?? 0) >= (q?.points ?? 0)
             ? q?.correctResponseFeedback
@@ -726,7 +741,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
     {
       title: 'Has this been submitted?',
       description:
-        'Definitive answer to whether an assignment has been submitted, with the attempt id, timestamp and late flag. Use this rather than inferring from a grade list or attempt list, both of which can read as "not submitted" for work that was submitted.',
+        'Verify from visible attempts whether an assignment has been submitted, with the attempt id, timestamp and late flag. Use this rather than inferring from a grade list or attempt list, both of which can read as "not submitted" for work that was submitted.',
       inputSchema: {
         courseId: z.string().describe('Course id, e.g. "_12345_1".'),
         columnId: z.string().describe('Gradebook column id from bb_list_grades.'),
@@ -736,7 +751,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
     guard('bb_submission_status', async ({ courseId, columnId }) => {
       const client = await getClient();
       const [column, status] = await Promise.all([
-        client.getGradeColumn(courseId, columnId).catch(() => undefined),
+        client.getGradeColumn(courseId, columnId).catch(error => { note('column', error); return undefined; }),
         client.getSubmissionStatus(courseId, columnId),
       ]);
 
@@ -744,13 +759,13 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
         [
           `# ${column ? columnName(column) : columnId}`,
           '',
-          status.submitted
+          status.submitted === null ? '**Unverified.** Check Blackboard before acting.' : status.submitted
             ? status.draft
               ? '**Submitted.** A newer draft is also saved and has not been submitted.'
               : '**Submitted.**'
             : status.draft
               ? '**Not submitted.** A draft is saved but has not been handed in.'
-              : '**Not submitted.**',
+              : '**No submission visible.**',
           '',
           table([
             { field: 'attemptId', value: status.attemptId },
@@ -762,9 +777,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
             { field: 'points possible', value: column?.possible },
           ]),
           '',
-          status.submitted
-            ? '_All timestamps are UTC. Convert for display._'
-            : '_Derived from the gradebook record. A missing grade record means no attempt exists._',
+          '_UTC. Status reflects accessible attempts only. Missing evidence does not prove absence._',
         ].join('\n'),
       );
     }),
@@ -799,15 +812,13 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
       // Read the attempt first. Submitting something already submitted, or an
       // attempt that does not exist, should fail before any write is attempted.
       const before = await client.getAttempt(args.courseId, args.attemptId);
-      if (before.status && before.status !== 'IN_PROGRESS') {
+      if (before.status !== 'IN_PROGRESS') {
         throw new BlackboardError('FORBIDDEN', `This attempt is already ${before.status}.`, {
           hint: 'Only an IN_PROGRESS attempt can be submitted. Use bb_review_quiz_attempt to inspect what was recorded.',
         });
       }
 
-      const answered = await client
-        .listAttemptAnswers(args.courseId, args.attemptId)
-        .catch(() => []);
+      const answered = await client.listAttemptAnswers(args.courseId, args.attemptId);
       const blank = answered.filter(
         (a) => a.givenAnswer === undefined || a.givenAnswer === null,
       ).length;
@@ -857,7 +868,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
 
       const column = await client.getGradeColumn(courseId, columnId);
       const attempt = await client.createDraftAttempt(courseId, columnId);
-      const answers = await client.listAttemptAnswers(courseId, attempt.id).catch(() => []);
+      const answers = await client.listAttemptAnswers(courseId, attempt.id);
 
       const rows = answers
         .sort(

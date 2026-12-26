@@ -74,7 +74,7 @@ export async function importHar(
   opts: { url?: string; captureSession?: boolean } = {},
 ): Promise<HarImportResult> {
   const size = statSync(file).size;
-  log.info(`Reading HAR (${fmtBytes(size)})`);
+  log.info('Reading HAR');
   if (size > 400 * 1024 * 1024) {
     throw new BlackboardError('BAD_INPUT', `HAR is ${fmtBytes(size)}, too large to parse safely.`, {
       hint: 'Re-record a shorter session, or filter the HAR to your Blackboard host first.',
@@ -218,8 +218,8 @@ export async function importHar(
         await session.persist();
         sessionCaptured = true;
         log.info('A session was recovered from the HAR.');
-      } catch (err) {
-        log.warn('HAR contained cookies but they were not usable', String(err));
+      } catch {
+        log.warn('HAR session unavailable');
       }
     }
   }

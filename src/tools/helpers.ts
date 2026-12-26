@@ -1,3 +1,4 @@
+import { operation, type Observation } from '../lib/operation.js';
 import { BlackboardClient } from '../client/index.js';
 import { toBlackboardError } from '../lib/errors.js';
 import { log } from '../lib/logger.js';
@@ -13,7 +14,7 @@ export interface ToolResult {
 
 export const text = (body: string): ToolResult => ({
   content: [{ type: 'text', text: isAcademicProfile()
-    ? body.replace(/(https?:\/\/)[^\/\s<>?#]+@/gi, '$1')
+    ? body.replace(/(https?:\/\/)[^/\s<>?#]+@/gi, '$1')
       .replace(/(?:https?:\/\/[^\s<>?#]+|\/(?:bbcswebdav|learn\/api|ultra)\/[^\s<>?#]*)[?#][^\s<>]*/gi,
       (link) => link.split(/[?#]/, 1)[0] ?? '')
     : body }],
@@ -31,17 +32,24 @@ export const text = (body: string): ToolResult => ({
 export function guard<A>(
   name: string,
   handler: (args: A) => Promise<ToolResult>,
-): (args: A) => Promise<ToolResult> {
-  return async (args: A) => {
+): (args: A, extra?: { signal?: AbortSignal }) => Promise<ToolResult> {
+  return async (args, extra) => {
+    const issues: Observation[] = [];
     const started = Date.now();
     try {
-      const result = await handler(args);
+      const result = await operation.run({ signal: extra?.signal, issues }, () => handler(args));
+      if (issues.length && !result.structuredContent) {
+        result.structuredContent = { status: 'partial', issues, text: result.content[0]?.text };
+        result.content.unshift({ type: 'text', text: 'PARTIAL. Do not infer absence. ' + JSON.stringify(issues) });
+      }
       log.debug(`${name} ok`, { ms: Date.now() - started });
       return result;
     } catch (err) {
       const be = toBlackboardError(err);
-      log.warn(`${name} failed: ${be.code}`, isAcademicProfile() ? undefined : be.message);
-      return { ...text(be.describe()), isError: true };
+      log.warn(`${name} failed: ${be.code}`);
+      const message = be.code === 'INTERNAL' ? 'Unexpected response or local error.' : be.describe();
+      return { ...text(message), isError: true,
+        structuredContent: { status: 'failed', code: be.code, checkedAt: new Date().toISOString() } };
     }
   };
 }

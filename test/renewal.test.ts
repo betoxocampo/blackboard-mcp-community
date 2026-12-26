@@ -328,6 +328,18 @@ describe('stored session sharing between processes', () => {
     assert.equal(await running.adoptIfNewer(), false);
   });
 
+  test('adopting another login is distinct from verifying renewal', async () => {
+    const first = await makeSession({ xsrf: 'FIRST', capturedAt: new Date('2026-01-01T00:00:00Z') });
+    await first.persist();
+    const running = await Session.load();
+    const newer = await makeSession({ xsrf: 'NEWER', capturedAt: new Date('2026-01-02T00:00:00Z') });
+    await newer.persist();
+    const result = await refreshSession(running, { force: true });
+    assert.equal(result.adopted, true);
+    assert.equal(running.lastVerifiedRenewalAt, null);
+    assert.deepEqual(result.hops, []);
+  });
+
   test('a long-running process adopts a newer sign-in', async () => {
     const server = await makeSession({ xsrf: 'OLD', capturedAt: new Date('2026-01-01T00:00:00Z') });
     await server.persist();
@@ -487,4 +499,44 @@ describe('HttpClient renewal resilience', () => {
     assert.equal(await client.sessionSecondsRemaining(), 60);
     assert.equal(http.healthSnapshot().interactiveLoginRequired, false);
   });
+});
+
+test('overlapping clients, delayed expiry and a restart see a single verified renewal',async()=>{
+  await (await makeSession()).persist();
+  const config={baseUrl:BB,allowWrites:false,pageSize:10,maxDownloadBytes:1024,extraHosts:[]};
+  const clients=await Promise.all([1,2].map(async()=>new HttpClient(await Session.load(),config)));
+  let walks=0;
+  stubFetch(async(url,init)=>{
+    if(url.pathname==='/ultra'){
+      walks++;
+      await sleep(30);
+      return page('<html>ultra</html>',[RENEWED_COOKIE]);
+    }
+    if(url.pathname===selfPath) return Response.json({id:account});
+    if(new Headers(init?.headers).get('cookie')?.includes('xsrf:NEW')) return Response.json({ok:true});
+    if(url.pathname==='/slow') await sleep(150);
+    return new Response('expired',{status:401});
+  });
+  const results=await Promise.all(clients.flatMap(http=>['/fast','/slow'].map(path=>http.json({path}))));
+  assert.deepEqual(results,Array(4).fill({ok:true}));
+  assert.equal(walks,1);
+  assert.ok((await Session.load()).lastVerifiedRenewalAt);
+});
+
+test('identical forced cookie is continuity, not renewal',async()=>{
+  const session=await makeSession();
+  stubFetch(()=>page('ok',['BbRouter=expires:1,id:1,xsrf:OLD; Path=/; Secure']));
+  assert.equal((await refreshSession(session,{force:true})).ok,false);
+  assert.equal(session.lastVerifiedRenewalAt,null);
+});
+
+test('interactive challenge pauses renewal across restart without posting a form',async()=>{
+  await (await makeSession()).persist();
+  stubFetch(()=>page('<form><input name="otp"></form>'));
+  for (let i=0;i<2;i++) {
+    const result=await refreshSession(await Session.load(),{force:true});
+    assert.equal(result.needsInteractiveLogin,true);
+  }
+  assert.equal(calls.length,1);
+  assert.equal((await Session.load()).lastVerifiedRenewalAt,null);
 });

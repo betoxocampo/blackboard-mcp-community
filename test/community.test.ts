@@ -10,8 +10,10 @@ import { isAcademicProfile, loadConfigOrNull } from '../dist/config.js';
 test('install points to this build and keeps the original client entry separate', () => {
   const entry = serverEntry();
   assert.equal(entry.command, process.execPath);
-  assert.deepEqual(entry.args, [fileURLToPath(new URL('../dist/cli.js', import.meta.url))]);
-  assert.deepEqual(entry.env, { BLACKBOARD_MCP_PROFILE: 'academic' });
+  assert.equal(entry.args[0],fileURLToPath(new URL('../dist/cli.js', import.meta.url)));
+  assert.deepEqual(entry.args.slice(1,4),['serve','--student','--state-root']);
+  assert.deepEqual(entry.args.slice(-2),['--pack','all']);
+  assert.deepEqual(entry.env, { BLACKBOARD_MCP_PROFILE: 'academic', BLACKBOARD_MCP_ACADEMIC_ACTIONS: '0' });
   assert.match(install('codex').snippet, /\[mcp_servers\.blackboard_community\]/);
   assert.deepEqual(JSON.parse(install('cursor').snippet).mcpServers, { blackboard_community: entry });
   assert.equal(serverEntry({ allowWrites: true }).env?.BLACKBOARD_MCP_ACADEMIC_ACTIONS, '1');
@@ -26,6 +28,7 @@ test('missing or unrecognised profiles cannot grant generic write access', (t) =
   assert.equal(isAcademicProfile(), true);
   assert.equal(loadConfigOrNull()?.allowWrites, false);
   process.env.BLACKBOARD_MCP_PROFILE = 'typo';
+  process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS = '1';
   assert.equal(isAcademicProfile(), true);
   assert.equal(loadConfigOrNull()?.allowWrites, false);
 });

@@ -13,7 +13,11 @@ export function requireCondition(value: unknown, message: string): asserts value
 
 // Separate the short-lived document/draft cache from the minimal action history.
 export function store<T>(fn: (db: DatabaseSync) => T): T {
-  const db = new DatabaseSync(join(ensureDir(stateDir()), 'academic.sqlite'));
+  // Reuse a compatible history during upgrades. Never take paths from tool arguments.
+  const file = process.env.BLACKBOARD_MCP_HISTORY_FILE ?? 'academic.sqlite';
+  requireCondition(/^[a-zA-Z0-9_-]{1,48}\.sqlite$/.test(file) && file.toLowerCase() !== 'renewal.sqlite',
+    'Invalid local history filename.');
+  const db = new DatabaseSync(join(ensureDir(stateDir()), file));
   try {
     db.exec(`
       PRAGMA busy_timeout=3000;
@@ -30,7 +34,7 @@ export function store<T>(fn: (db: DatabaseSync) => T): T {
     const now = Date.now();
     db.prepare('DELETE FROM documents WHERE expires <= ?').run(now);
     db.prepare("UPDATE actions SET state='expired', payload=NULL WHERE state='pending' AND expires <= ?").run(now);
-    db.prepare('DELETE FROM actions WHERE created < ?').run(now - 90 * 86400000);
+    db.prepare("DELETE FROM actions WHERE created < ? AND state NOT IN ('uncertain','sending')").run(now - 90 * 86400000);
     return fn(db);
   } finally {
     db.close();
@@ -49,7 +53,7 @@ export function prepare(owner: string, kind: string, target: string, preview: ob
     const prior = db
       .prepare(
         `SELECT state FROM actions WHERE owner=? AND
-      ((target=? AND state IN ('sending','uncertain')) OR
+      ((target=? AND (state IN ('sending','uncertain') OR (kind='assignment' AND state='confirmed'))) OR
        (fingerprint=? AND state='confirmed' AND created>?))`,
       )
       .get(owner, target, fingerprint, created - 3600000);
@@ -99,10 +103,17 @@ export function claim(owner: string, id: string, payload: string) {
   requireCondition(result.changes === 1, 'La acción cambió o venció. Prepara una vista nueva.');
 }
 
+export function checkpoint(owner: string, id: string, evidence: object) {
+  const result = store(db => db.prepare(
+    "UPDATE actions SET result=? WHERE owner=? AND id=? AND state='sending' AND expires>?"
+  ).run(JSON.stringify(evidence), owner, id, Date.now()));
+  requireCondition(result.changes === 1, 'La operación ya no está vigente. Verifica el borrador.');
+}
+
 export function finish(owner: string, id: string, result?: object) {
   store((db) =>
     db
-      .prepare("UPDATE actions SET state=?, result=? WHERE owner=? AND id=? AND state='sending'")
+      .prepare("UPDATE actions SET state=?, result=COALESCE(?,result) WHERE owner=? AND id=? AND state='sending'")
       .run(result ? 'confirmed' : 'uncertain', result ? JSON.stringify(result) : null, owner, id),
   );
 }

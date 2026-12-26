@@ -1,7 +1,7 @@
 {
   "name": "blackboard-mcp-community",
-  "version": "0.6.0-community.1",
-  "description": "Personal adaptation of felipedias-ie/blackboard-mcp for my academic needs. Credit goes to felipedias-ie and the original contributors.",
+  "version": "0.7.0",
+  "description": "Student MCP server for Blackboard Learn Ultra. Read-only by default. Based on felipedias-ie/blackboard-mcp and its contributors.",
   "keywords": [
     "blackboard",
     "blackboard-learn",
@@ -36,6 +36,10 @@
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js"
     },
+    "./notion-preview": {
+      "types": "./dist/adapters/notion-preview.d.ts",
+      "import": "./dist/adapters/notion-preview.js"
+    },
     "./client": {
       "types": "./dist/client/index.d.ts",
       "import": "./dist/client/index.js"
@@ -44,16 +48,22 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "guide"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "build": "tsc -p tsconfig.build.json && node -e \"if (process.platform!=='win32')require('node:fs').chmodSync('dist/cli.js',0o755)\"",
     "dev": "tsc -p tsconfig.build.json --watch",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
     "test": "npm run build && node --test --experimental-strip-types test/*.test.ts",
-    "lint": "npm run typecheck",
+    "lint": "oxlint src test scripts setup.mjs --deny-warnings",
     "inspect": "npx @modelcontextprotocol/inspector node dist/cli.js",
-    "test:only": "node --test --experimental-strip-types test/*.test.ts"
+    "test:only": "node --test --experimental-strip-types test/*.test.ts",
+    "catalog": "node scripts/catalog.mjs",
+    "catalog:check": "node scripts/catalog.mjs --check",
+    "benchmark": "node scripts/benchmark.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include='dist/**/*.js' test/*.test.ts",
+    "test:package": "node scripts/package-test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
@@ -63,6 +73,8 @@
   },
   "devDependencies": {
     "@types/node": "^24.5.2",
+    "oxlint": "1.99.0",
+    "prettier": "3.10.3",
     "typescript": "^5.9.2"
   },
   "optionalDependencies": {

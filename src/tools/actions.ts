@@ -1,8 +1,9 @@
+import { academicActionsEnabled } from '../config.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { displayName } from '../client/index.js';
 import { expand } from '../client/endpoints.js';
-import { BlackboardError } from '../lib/errors.js';
+import { BlackboardError, toBlackboardError } from '../lib/errors.js';
 import { claim, finish, followups, pending, prepare, requireCondition, store, track } from '../lib/academic-store.js';
 import { getClient, guard } from './helpers.js';
 import { chatFile, receiveFile, stage } from './documents.js';
@@ -40,6 +41,45 @@ export async function preview(input: Action) {
   return reply(prepare(owner, view.destination.kind, target, view, deadline ? Date.parse(deadline) : undefined));
 }
 
+// Receipts are authoritative only for the exact verified attempt. Conversation
+// metadata may show activity but cannot attribute it to this send.
+export async function reconcile(client: Awaited<ReturnType<typeof getClient>>, owner: string, actionId: string) {
+  const row = store(db => db.prepare(
+    "SELECT kind,result FROM actions WHERE owner=? AND id=? AND state IN ('uncertain','sending')"
+  ).get(owner,actionId));
+  if (!row?.result) return { status: 'manual_review' };
+  const ref = JSON.parse(String(row.result));
+  try {
+    const courseId = bbId.parse(ref.courseId);
+    if (row.kind==='assignment') {
+      const attemptId = bbId.parse(ref.attemptId);
+      const attempt = await client.getAttempt(courseId,attemptId);
+      const receipt = attempt.attemptReceipt;
+      if (attempt.id===attemptId && receipt?.receiptId && !attempt.submissionHasFilePartsWithErrors &&
+          attempt.status!=='IN_PROGRESS') {
+        const proof = { ...ref, receiptId: receipt.receiptId, submittedAt: receipt.submissionDate,
+          late: receipt.lateSubmission, recovered: true };
+        store(db=>db.prepare(
+          "UPDATE actions SET state='confirmed',result=? WHERE owner=? AND id=? AND state IN ('sending','uncertain') AND result=?"
+        ).run(JSON.stringify(proof),owner,actionId,String(row.result)));
+        return { status:'confirmed', ...proof };
+      }
+      return { status:'unverified', attemptId, observed:attempt.status };
+    }
+    if (row.kind==='forum') {
+      const forum = bbId.parse(ref.forumId);
+      const posts = ref.parentId ? await client.listForumReplies(courseId,forum,bbId.parse(ref.parentId)) :
+        await client.listForumMessages(courseId,forum);
+      return { status:'manual_review', observedPosts:posts.length };
+    }
+    const threads = await client.listConversations(courseId,{limit:100});
+    return { status:'manual_review', threadSeen:ref.conversationId ?
+      threads.some(t=>t.id===ref.conversationId) : null };
+  } catch (error) {
+    return { status:'unverified', code:toBlackboardError(error).code };
+  }
+}
+
 export async function execute(actionId: string) {
   const { client, owner, userId } = await context();
   const payload = pending(owner, actionId);
@@ -52,9 +92,11 @@ export async function execute(actionId: string) {
   claim(owner, actionId, payload);
   let result;
   try {
-    result = await deliver(client, owner, current);
+    result = await deliver(client, owner, actionId, current);
   } catch (error) {
     finish(owner, actionId);
+    const observed = await reconcile(client, owner, actionId);
+    if (observed.status==='confirmed') return reply({actionId,...observed});
     const code = error instanceof BlackboardError ? error.code : 'UNVERIFIED';
     throw new BlackboardError(
       'UPSTREAM',
@@ -88,7 +130,7 @@ export function registerActions(server: McpServer) {
     ),
   );
 
-  if (process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS !== '1') return;
+  if (!academicActionsEnabled()) return;
 
   server.registerTool(
     'bb_open_message',
@@ -212,11 +254,14 @@ export function registerActions(server: McpServer) {
     {
       description:
         'Check recent previews, delivery status and receipts without sending again. Uncertain or sending requires checking Blackboard.',
-      inputSchema: { actionId: z.uuid().optional() },
-      annotations: read,
+      inputSchema: { actionId: z.uuid().optional(),
+        reconcile: z.boolean().optional().describe('With actionId, recheck an uncertain receipt by read only. Never resends.') },
+      annotations: { ...read, readOnlyHint: false, destructiveHint:false },
     },
-    guard('bb_action_history', async ({ actionId }) => {
-      const { owner } = await context();
+    guard('bb_action_history', async ({ actionId, reconcile: check }) => {
+      const { client, owner } = await context();
+      requireCondition(!check || actionId, 'Indica la acción que deseas verificar.');
+      const observation = check && actionId ? await reconcile(client, owner, actionId) : undefined;
       const rows = store((db) =>
         db
           .prepare(
@@ -225,7 +270,7 @@ export function registerActions(server: McpServer) {
           )
           .all(owner, actionId ?? null, actionId ?? null),
       );
-      return reply({ actions: rows.map((r) => ({ ...r, result: r.result ? JSON.parse(String(r.result)) : null })) });
+      return reply({ observation, actions: rows.map((r) => ({ ...r, result: r.result ? JSON.parse(String(r.result)) : null })) });
     }),
   );
   server.registerTool(
@@ -241,7 +286,8 @@ export function registerActions(server: McpServer) {
       annotations: local,
     },
     guard('bb_track_conversation', async ({ courseId, conversationId, state, due }) => {
-      const { owner } = await context();
+      const { owner, client } = await context();
+      client.http.invalidate();
       track(owner, courseId, conversationId, state, due ? new Date(due).toISOString() : undefined);
       return reply({ courseId, conversationId, state, due });
     }),

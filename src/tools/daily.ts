@@ -9,21 +9,23 @@ import {
 } from '../client/index.js';
 import { BlackboardError, toBlackboardError } from '../lib/errors.js';
 import { htmlToText } from '../lib/extract.js';
-import { isAcademicProfile } from '../config.js';
+import { academicActionsEnabled } from '../config.js';
 import { followups, ownerKey } from '../lib/academic-store.js';
+import { snapshot } from '../lib/snapshots.js';
 import { log } from '../lib/logger.js';
 import { getClient, guard } from './helpers.js';
 
 const DAY = 86_400_000;
 const PAGE_SIZE = 100;
 const MAX_COURSES = 30;
-const MAX_SUMMARY_BYTES = 30 * 1024;
-const MAX_TOOL_PAYLOAD_BYTES = 62 * 1024;
+const MAX_SUMMARY_BYTES = 29 * 1024;
+const MAX_TOOL_PAYLOAD_BYTES = 60 * 1024;
 const COMMUNICATION_PREVIEW_LIMIT = 180;
 const TIME_ZONE = 'UTC';
 const isoWithOffset = z.iso.datetime({ offset: true });
 
 const dailyInput = {
+  refresh: z.boolean().optional().describe('Discard the 15-second summary snapshot and read again.'),
   since: isoWithOffset.optional().describe('Previous nextSince timestamp, including its time zone. Default: 24 hours ago.'),
   days: z.number().int().min(1).max(30).optional().describe('Deadline lookahead in days. Default: 14.'),
   lookBackDays: z.number().int().min(1).max(90).optional().describe('Deadline lookback in days. Default: 30.'),
@@ -123,7 +125,7 @@ function batchRead(
   query: Record<string, string> = {},
 ): BatchRequest {
   const path = expand(operation, { courseId });
-  if (!/^\/learn\/api\/v1\//.test(path)) {
+  if (!path.startsWith('/learn/api/v1/')) {
     throw new BlackboardError('UPSTREAM', 'Course endpoints are unavailable in the expected batch format.');
   }
   const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: '0', ...query });
@@ -158,8 +160,11 @@ async function collectPages(
 
   // Keep each response paired with its own read. A short or malformed batch
   // cannot safely identify which course produced the returned rows.
-  const chunks = Array.from({ length: Math.ceil(pages.length / 20) }, (_, index) =>
-    pages.slice(index * 20, (index + 1) * 20));
+  let pending = pages;
+  for (let round=0; pending.length && round<3; round++) {
+  const chunks = Array.from({ length: Math.ceil(pending.length / 20) }, (_, index) =>
+    pending.slice(index * 20, (index + 1) * 20));
+  pending = [];
   // HttpClient already limits requests in flight, so a failing batch need not
   // delay reads for unrelated courses and categories.
   await Promise.all(chunks.map(async (chunk) => {
@@ -182,7 +187,7 @@ async function collectPages(
         });
         continue;
       }
-      stats.get(source)!.succeeded += 1;
+      if (round===0) stats.get(source)!.succeeded += 1;
       const validRows = results.filter((row) => {
         if (row === null || typeof row !== 'object') return false;
         const { courseId } = row as { courseId?: unknown };
@@ -190,9 +195,20 @@ async function collectPages(
       });
       if (validRows.length !== results.length) issues.push({ source, courseId: course.id, code: 'INVALID_ROWS' });
       const paging = reply?.body?.paging;
-      if (paging?.nextPage || (paging?.count ?? 0) > results.length ||
+      const original=chunk[index]!;
+      const [path, query]=original.request.relativeUrl.split('?');
+      const params=new URLSearchParams(query);
+      const offset=Number(params.get('offset'));
+      if (paging?.nextPage || (paging?.count ?? 0) > results.length+offset ||
           (paging?.nextPage === undefined && results.length >= PAGE_SIZE)) {
-        issues.push({ source, courseId: course.id, code: 'SOURCE_PAGE_LIMIT' });
+        const link = paging?.nextPage && URL.parse(paging.nextPage,'https://example.invalid/');
+        const nextOffset=link && link.searchParams.get('offset');
+        // Only reuse the offset, never a returned path, query scope or host.
+        if (round<2 && results.length && nextOffset && /^\d+$/.test(nextOffset) &&
+            Number(nextOffset)===offset+results.length && link && link.pathname==='/learn/api/'+path) {
+          params.set('offset',nextOffset);
+          pending.push({source,course,request:{method:'GET',relativeUrl:path+'?'+params}});
+        } else issues.push({ source, courseId: course.id, code: 'SOURCE_PAGE_LIMIT' });
       }
       switch (source) {
         case 'grades':
@@ -210,6 +226,7 @@ async function collectPages(
       }
     }
   }));
+  }
   return collected;
 }
 
@@ -310,9 +327,13 @@ export async function buildDailySummary(client: DailyClient, input: DailyInput, 
     return id;
   });
   const identityNeedsLogin = issues.some(isAuthError);
-  const [memberships, todo, stream] = identityNeedsLogin ? [undefined, undefined, undefined] : await Promise.all([
-    read('courses', () => client.listCourses({ availableOnly: true, includeHidden: true })),
-    read('datedAssignments', () => client.listTodo({ ...window, annotateSubmissions: false })),
+  // Start fan-out as soon as the course IDs arrive. The final window and
+  // stream can share the HTTP budget with batches for those courses.
+  const courseRead = identityNeedsLogin ? undefined :
+    read('courses', () => client.listCourses({ availableOnly: true, includeHidden: true }));
+  const independent = identityNeedsLogin ? undefined : Promise.all([
+    read('datedAssignments', () => client.listTodo({ ...window, annotateSubmissions: false,
+      onGap: code => issues.push({source:'datedAssignments',code}) })),
     read('activity', async () => {
       const response = await client.getStream();
       if (!Array.isArray(response?.sv_streamEntries)) {
@@ -321,13 +342,14 @@ export async function buildDailySummary(client: DailyClient, input: DailyInput, 
       return response;
     }),
   ]);
+  const memberships = await courseRead;
   const allCourses = courseList(memberships ?? []);
   const courses = allCourses.slice(0, MAX_COURSES);
   const coursesById = new Map(courses.map((course) => [course.id, course]));
   if (allCourses.length > courses.length) issues.push({ source: 'courses', code: 'COURSE_LIMIT' });
-  if (stream?.sv_moreData === true) issues.push({ source: 'activity', code: 'ACTIVITY_FEED_LIMIT' });
-
   const pages = await collectPages(client, courses, userId, issues, stats);
+  const [todo, stream] = await independent ?? [];
+  if (stream?.sv_moreData === true) issues.push({ source: 'activity', code: 'ACTIVITY_FEED_LIMIT' });
   // Include the boundary again: a change discovered after the previous scan
   // started can share that scan's timestamp. The consumer has stable IDs.
   const recent = (timestamp: string | null) => timestamp !== null && timestamp >= since && timestamp <= queriedAt;
@@ -490,16 +512,18 @@ export async function buildDailySummary(client: DailyClient, input: DailyInput, 
     const sourceIssues = issues.filter(({ source }) => sources.includes(source) || source === 'courses');
     const omitted = Math.max(0, items.length - limit);
     const status: SectionStatus = !available ? 'unavailable' : missed || sourceIssues.length || omitted ? 'partial' : 'ok';
-    return { status, items: items.slice(0, limit), omitted };
+    const denied = sourceIssues.some(i => ['FORBIDDEN','HTTP_403'].includes(i.code));
+    return { status, checkedAt: queriedAt, access: denied ? 'denied_in_part_or_full' :
+      !available ? 'unavailable' : missed ? 'incomplete' : 'available', items: items.slice(0, limit), omitted };
   };
-  const tracked = userId && client.config && isAcademicProfile() && process.env.BLACKBOARD_MCP_ACADEMIC_ACTIONS === '1'
+  const tracked = userId && client.config && academicActionsEnabled()
     ? followups(ownerKey(client.config.baseUrl,userId)).map(row => {
       const thread = messages.find(m=>m.courseId===row.courseId && m.conversationId===row.conversationId);
       return {...row, dueNow:typeof row.due==='string' && Date.parse(row.due)<=Date.parse(queriedAt),
         newActivity:thread?.timestamp ? Date.parse(thread.timestamp)>Date.parse(String(row.updated)) : null};
     }) : [];
   const sections = {
-    followups: {status:(!userId ? 'unavailable' : tracked.length>limit ? 'partial' : 'ok') as SectionStatus, items:tracked.slice(0,limit), omitted:Math.max(0,tracked.length-limit)},
+    followups: {checkedAt: queriedAt, enabled: academicActionsEnabled(), status:(!userId ? 'unavailable' : tracked.length>limit ? 'partial' : 'ok') as SectionStatus, items:tracked.slice(0,limit), omitted:Math.max(0,tracked.length-limit)},
     datedAssignments: section(datedAssignments, 'datedAssignments'),
     undatedAssignments: section(undatedAssignments, 'assignmentColumns', 'grades'),
     grades: section(publishedGrades, 'grades'),
@@ -561,6 +585,19 @@ export async function buildDailySummary(client: DailyClient, input: DailyInput, 
   return result;
 }
 
+export async function cachedDailySummary(client: BlackboardClient, input: DailyInput) {
+  const { refresh, ...params } = input;
+  const read = await snapshot(client, 'daily:' + JSON.stringify(params),
+    () => buildDailySummary(client, params), 15_000, result => result.status === 'ok', refresh);
+  const result = read.value;
+  if (read.issues.length) {
+    if (result.status === 'ok') result.status = 'partial';
+    result.nextSince = null;
+  }
+  return { ...result, cache: { hit: read.cached, observedAt: read.observedAt, ageMs: read.ageMs, ttlMs: 15_000 },
+    sourceWarnings: read.issues };
+}
+
 export function registerDailyTools(server: McpServer): void {
   server.registerTool('bb_daily_summary', {
     title: 'Get a daily Blackboard summary',
@@ -568,7 +605,7 @@ export function registerDailyTools(server: McpServer): void {
     inputSchema: dailyInput,
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, guard('bb_daily_summary', async (input) => {
-    const result = await buildDailySummary(await getClient(), input);
+    const result = await cachedDailySummary(await getClient(), input);
     log.info('bb_daily_summary completed', { runId: result.runId, queriedAt: result.queriedAt, status: result.status });
     return encodeSummary(result);
   }));

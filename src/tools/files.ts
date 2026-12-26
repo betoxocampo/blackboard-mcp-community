@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { basename } from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { getClient, guard, text, table, clip, section } from './helpers.js';
+import { getClient, guard, text, table, clip } from './helpers.js';
 import {
-  courseLabel, fileDetailOf, type BlackboardClient, type BbContent,
+  fileDetailOf, type BlackboardClient, type BbContent,
 } from '../client/index.js';
 import { BlackboardError } from '../lib/errors.js';
+import { note } from '../lib/operation.js';
 import { isAcademicProfile } from '../config.js';
 import { downloadToDisk, rawFileUrl, courseSubdir, fmtBytes, safeFileName } from '../lib/files.js';
 import { extractText, extractEmbeddedFiles } from '../lib/extract.js';
@@ -76,7 +77,8 @@ async function resolveFileTargets(
         source: 'attachment',
       });
     }
-  } catch {
+  } catch (error) {
+    note('attachments',error);
     // Tenants without the attachments sub-resource return 404/403; not fatal.
   }
 
@@ -113,7 +115,7 @@ async function fetchLinkedDocument(
   const fileName = safeFileName(externalFileName(opts.title, doc, fetched.format));
   ensureDir(opts.dir);
   const path = join(opts.dir, fileName);
-  writeFileSync(path, fetched.data, { mode: 0o600 });
+  writeFileSync(path, fetched.data, { mode: 0o600, flag: 'wx' });
   return {
     path,
     fileName,
@@ -214,8 +216,8 @@ export function registerFileTools(server: McpServer): void {
             for (const att of await client.listAttachments(args.courseId, node.id)) {
               push(node, att.fileName ?? att.id, att.size, att.mimeType, 'attachment');
             }
-          } catch {
-            /* no attachments sub-resource on this item */
+          } catch (error) {
+            note('attachments',error);
           }
         }
       }
@@ -302,7 +304,7 @@ export function registerFileTools(server: McpServer): void {
               { field: 'link', value: external.viewUrl },
               { field: 'fetched as', value: dl.format },
               { field: 'size', value: fmtBytes(dl.bytes) },
-              { field: 'saved to', value: dl.path },
+              { field: 'saved to', value: isAcademicProfile() ? dl.fileName : dl.path },
               { field: 'other formats', value: external.formats.filter((f) => f !== dl.format).join(', ') },
               {
                 field: 'pages',
@@ -341,7 +343,7 @@ export function registerFileTools(server: McpServer): void {
         { field: 'from', value: `${item.title ?? args.contentId} (${handlerLabel(item.contentHandler)})` },
         { field: 'size', value: fmtBytes(dl.bytes) },
         { field: 'type', value: dl.mimeType },
-        { field: 'saved to', value: dl.path },
+        { field: 'saved to', value: isAcademicProfile() ? dl.fileName : dl.path },
         { field: 'format', value: extracted.format },
         {
           field: 'pages',
@@ -412,7 +414,7 @@ export function registerFileTools(server: McpServer): void {
             `Fetched a linked ${external.kind} from ${external.provider}.`,
             '',
             table([
-              { file: dl.fileName, size: fmtBytes(dl.bytes), format: dl.format, path: dl.path },
+              { file: dl.fileName, size: fmtBytes(dl.bytes), format: dl.format, path: isAcademicProfile() ? dl.fileName : dl.path },
             ]),
             '',
             `Source: ${external.viewUrl}`,
@@ -437,10 +439,10 @@ export function registerFileTools(server: McpServer): void {
             size: fmtBytes(dl.bytes),
             type: dl.mimeType,
             status: dl.cached ? 'already present' : 'downloaded',
-            path: dl.path,
+            path: isAcademicProfile() ? dl.fileName : dl.path,
           });
         } catch (err) {
-          rows.push({ file: t.fileName, status: `failed: ${(err as Error).message}` });
+          rows.push({ file: t.fileName, status: `failed: ${note('attachment', err)}` });
         }
       }
 
@@ -499,7 +501,7 @@ export function registerFileTools(server: McpServer): void {
         } catch (err) {
           rows.push({
             file: clip(detail.fileName, 50),
-            status: `failed: ${clip((err as Error).message, 70)}`,
+            status: `failed: ${note('attachment', err)}`,
           });
         }
       }
@@ -558,9 +560,9 @@ export function registerFileTools(server: McpServer): void {
             maxBytes: client.config.maxDownloadBytes,
             expectedBytes: f.fileSize,
           });
-          rows.push({ file: dl.fileName, size: fmtBytes(dl.bytes), path: dl.path, status: 'ok' });
+          rows.push({ file: dl.fileName, size: fmtBytes(dl.bytes), path: isAcademicProfile() ? dl.fileName : dl.path, status: 'ok' });
         } catch (err) {
-          rows.push({ file: f.fileName, status: `failed: ${(err as Error).message}` });
+          rows.push({ file: f.fileName, status: `failed: ${note('attachment', err)}` });
         }
       }
 

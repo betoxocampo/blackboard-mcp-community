@@ -1,3 +1,4 @@
+import { note } from '../lib/operation.js';
 import { Session } from '../auth/session.js';
 import { loadConfigOrNull, type Config } from '../config.js';
 import { HttpClient } from './http.js';
@@ -52,8 +53,17 @@ export function rebucketSubmitted(
   );
 }
 
+function ownGrades(rows: BbGrade[], uid: string, course: string, column?: string) {
+  if (rows.some(g => (g.userId && g.userId !== uid) || (g.courseId && g.courseId !== course) ||
+      (column && g.columnId && g.columnId !== column)))
+    throw new BlackboardError('FORBIDDEN','Unexpected grade owner or course.');
+  return rows;
+}
+
 export class BlackboardClient {
   private selfCache: BbUser | null = null;
+  private identityJar?: object;
+  private verifiedUntil = 0;
   private courseNameCache = new Map<string, string>();
 
   constructor(
@@ -89,6 +99,7 @@ export class BlackboardClient {
     const limit = opts.limit ?? this.config.pageSize;
     const out: T[] = [];
     let offset = opts.offset ?? 0;
+    const visited = new Set<string>();
     let next: string | undefined = path;
     let query: Record<string, string | number | boolean | undefined> | undefined = {
       ...opts.query,
@@ -98,10 +109,14 @@ export class BlackboardClient {
 
     for (let guard = 0; next && out.length < limit && guard < 50; guard += 1) {
       const page: Paged<T> = await this.http.json<Paged<T>>({ path: next, query });
-      const rows = page?.results ?? [];
+      if (!Array.isArray(page?.results)) throw new BlackboardError('UPSTREAM', 'Missing results in Blackboard page.');
+      const rows = page.results;
       out.push(...rows);
       query = undefined; // nextPage already carries its own query string.
-      if (rows.length === 0) break;
+      if (!rows.length) {
+        if (page.paging?.nextPage || (page.paging?.count??0)>offset) note('pagination','EMPTY_CONTINUATION');
+        break;
+      }
 
       // A link that does not move forward is not a next page. The calendar
       // returns every entry in the window on the first page, whatever `limit`
@@ -110,10 +125,28 @@ export class BlackboardClient {
       // so `bb_calendar` showed entries from years before the window.
       const link = page?.paging?.nextPage || undefined;
       const linkOffset = link ? offsetOf(link) : undefined;
-      if (linkOffset !== undefined && linkOffset <= offset) break;
+      if (linkOffset !== undefined && linkOffset <= offset) { note('pagination','NON_ADVANCING'); break; }
+      if (!link && (page.paging?.count??0)>offset+rows.length) note('pagination','MISSING_CONTINUATION');
       if (linkOffset !== undefined) offset = linkOffset;
+      if (link) {
+        const target = new URL(link, this.config.baseUrl);
+        const original = new URL(path, this.config.baseUrl);
+        if (target.origin !== original.origin || target.pathname !== original.pathname ||
+            target.username || target.password || visited.has(target.href)) {
+          throw new BlackboardError('UPSTREAM', 'Unexpected or repeated page link.');
+        }
+        visited.add(target.href);
+        for (const [key, value] of Object.entries(opts.query ?? {})) {
+          if (value === undefined) continue;
+          if (target.searchParams.has(key) && target.searchParams.get(key) !== String(value)) {
+            throw new BlackboardError('UPSTREAM', 'Page link changed query scope.');
+          }
+        }
+        query = opts.query;
+      }
       next = link;
     }
+    if ((next && out.length >= limit) || out.length > limit || visited.size >= 50) note('pagination', 'LIMIT');
     return out.slice(0, limit);
   }
 
@@ -150,6 +183,7 @@ export class BlackboardClient {
         forceAllowWrite: true,
       });
       const rows = Array.isArray(res) ? res : (res?.results ?? []);
+      if (!Array.isArray(rows) || rows.length !== slice.length) throw new BlackboardError('UPSTREAM', 'Incomplete batch response.');
       out.push(...rows);
     }
     return out;
@@ -250,7 +284,9 @@ export class BlackboardClient {
   // ── identity ────────────────────────────────────────────────────────────
 
   async whoami(): Promise<BbUser> {
-    if (this.selfCache) return this.selfCache;
+    await this.http.adoptStoredSession?.();
+    if (this.selfCache && this.identityJar === this.http.session.jar && Date.now() < this.verifiedUntil) return this.selfCache;
+    this.courseNameCache.clear();
     const user = await this.http.json<BbUser>({
       path: expand('self'),
       query: { expand: 'systemRoles,insRoles' },
@@ -259,6 +295,8 @@ export class BlackboardClient {
       throw new BlackboardError('NOT_AUTHENTICATED', 'Blackboard did not verify the configured account.');
     }
     this.selfCache = user;
+    this.identityJar = this.http.session.jar;
+    this.verifiedUntil = Date.now() + 60_000;
     this.http.session.user = {
       id: user.id,
       userName: user.userName,
@@ -282,19 +320,20 @@ export class BlackboardClient {
    * The user's course memberships, with each course expanded.
    *
    * `includeCount` plus a high limit is what the Ultra course list itself does;
-   * course counts are small enough (tens) that one request is correct here.
+   * follow same-origin continuation links when the tenant caps the page.
    */
   async listCourses(
     opts: { userId?: string; includeHidden?: boolean; availableOnly?: boolean; organizations?: 'exclude' | 'only' | 'include' } = {},
   ): Promise<BbMembership[]> {
     const query = {
+      limit: 100,
       expand: 'course.effectiveAvailability,course.permissions,courseRole',
       includeCount: true,
-      limit: 10000,
     };
 
     // `/users/me/memberships` is the tidier path but is not present on every
     // Learn release, so fall back to the id-scoped form, which is.
+    let membershipPath = expand('selfMemberships');
     let page: Paged<BbMembership>;
     if (opts.userId) {
       page = await this.http.json<Paged<BbMembership>>({
@@ -306,19 +345,31 @@ export class BlackboardClient {
         page = await this.http.json<Paged<BbMembership>>({
           path: expand('selfMemberships'),
           query,
-          retries: 0,
         });
       } catch (err) {
         const code = err instanceof BlackboardError ? err.code : '';
         if (code !== 'NOT_FOUND' && code !== 'FORBIDDEN') throw err;
         log.debug('users/me/memberships unavailable; falling back to the id-scoped path');
         page = await this.http.json<Paged<BbMembership>>({
-          path: expand('userMemberships', { userId: await this.selfId() }),
+          path: membershipPath = expand('userMemberships', { userId: await this.selfId() }),
           query,
         });
       }
     }
-    let rows = page?.results ?? [];
+    if (!Array.isArray(page?.results)) throw new BlackboardError('UPSTREAM', 'Missing course memberships.');
+    let rows = page.results;
+    if (page.paging?.nextPage || (page.paging?.count ?? 0) > rows.length) {
+      const expected = opts.userId ? expand('userMemberships', {userId: opts.userId}) : membershipPath;
+      const link = page.paging?.nextPage;
+      if (!link || !rows.length) throw new BlackboardError('UPSTREAM', 'Incomplete memberships page.');
+      const next = new URL(link, this.config.baseUrl);
+      if (next.origin !== this.config.baseUrl || next.pathname !== expected || offsetOf(link) === 0)
+        throw new BlackboardError('UPSTREAM', 'Invalid membership continuation.');
+      const more = await this.paginate<BbMembership>(link, { limit: 5000, offset: offsetOf(link) ?? rows.length,
+        query: { expand:query.expand, includeCount:true } });
+      rows = rows.concat(more);
+      if ((page.paging?.count ?? 0) > rows.length) throw new BlackboardError('UPSTREAM', 'Incomplete course list.');
+    }
 
     for (const m of rows) {
       if (m.course?.id) {
@@ -349,7 +400,8 @@ export class BlackboardClient {
     if (cached) return cached;
     try {
       return courseLabel(await this.getCourse(courseId));
-    } catch {
+    } catch (error) {
+      note('course label', error);
       return courseId;
     }
   }
@@ -410,7 +462,7 @@ export class BlackboardClient {
         .filter((g) => g.memberships === undefined && (g.studentCount ?? 1) > 0)
         .map(async (g) => {
           const roster = await this.listRoster(courseId, { groupId: g.id, limit: 100 }).catch(
-            () => undefined,
+            err => { note('group members', err); return undefined; },
           );
           if (roster) {
             g.memberships = roster.map((m) => ({ userId: m.userId, groupId: g.id, membershipId: m.id }));
@@ -458,7 +510,7 @@ export class BlackboardClient {
       });
       return rows.map((c) => ({ ...c, _courseId: courseId, _depth: 0 }));
     } catch (err) {
-      log.debug(`No INTERACTIVE content for ${courseId}`, String(err));
+      note('interactive', err);
       return [];
     }
   }
@@ -500,7 +552,7 @@ export class BlackboardClient {
 
     const visit = async (nodes: BbContent[], depth: number, prefix: string): Promise<void> => {
       for (const node of nodes) {
-        if (out.length >= maxNodes) return;
+        if (out.length >= maxNodes) { note('content tree', 'NODE_LIMIT'); return; }
         if (seen.has(node.id)) continue; // Course links can create cycles.
         seen.add(node.id);
 
@@ -508,13 +560,14 @@ export class BlackboardClient {
         const path = prefix ? `${prefix} / ${label}` : label;
         out.push({ ...node, _courseId: courseId, _path: path, _depth: depth });
 
+        if (isContainer(node) && depth === maxDepth) note('content tree', 'DEPTH_LIMIT');
         if (isContainer(node) && depth < maxDepth) {
           try {
             const children = await this.listChildren(courseId, node.id, { limit: 200 });
             await visit(children, depth + 1, path);
           } catch (err) {
             // A single unreadable folder must not abort the whole walk.
-            log.debug(`Skipping children of ${node.id}`, String(err));
+            note('folder', err);
           }
         }
       }
@@ -589,31 +642,26 @@ export class BlackboardClient {
    */
   async getColumnGrades(courseId: string, columnId: string, userId?: string): Promise<BbGrade[]> {
     const uid = userId ?? (await this.selfId());
-    try {
-      return await this.paginate<BbGrade>(expand('columnGrades', { courseId, columnId }), {
-        limit: 100,
-        query: { userId: uid, expand: 'lastFeedbackAuthor,lastInstructorNotesAuthor' },
-      });
-    } catch (err) {
-      // A column the student has not touched has no grade row, and Blackboard
-      // answers 404 rather than an empty page. That is "nothing recorded yet",
-      // not a failure, so let the caller show the column on its own.
-      if (err instanceof BlackboardError && err.code === 'NOT_FOUND') return [];
-      throw err;
-    }
+    // A missing route is ambiguous. Only a successful empty page is evidence
+    // that no record was returned, especially before preparing an action.
+    const grades = await this.paginate<BbGrade>(expand('columnGrades', { courseId, columnId }), {
+      limit: 100,
+      query: { userId: uid, expand: 'lastFeedbackAuthor,lastInstructorNotesAuthor' },
+    });
+    return ownGrades(grades, uid, courseId, columnId);
   }
 
   /** Course-wide grade list for a user, with columns expanded. */
   async listGrades(courseId: string, userId?: string, opts: ListOptions = {}): Promise<BbGrade[]> {
     const uid = userId ?? (await this.selfId());
-    return this.paginate<BbGrade>(expand('grades', { courseId }), {
+    return ownGrades(await this.paginate<BbGrade>(expand('grades', { courseId }), {
       limit: opts.limit ?? 200,
       query: {
         userId: uid,
         expand: 'lastAttempt,attemptsLeft,submissionStatus,hasAttemptOrGradeFeedback,column',
         sort: 'column.position(asc)',
       },
-    });
+    }), uid, courseId);
   }
 
   /** All grading schemas defined in a course. */
@@ -632,15 +680,11 @@ export class BlackboardClient {
    * the membership record in `listCourses`.
    */
   async listDueDateExceptions(courseId: string, membershipId: string): Promise<unknown[]> {
-    try {
       return await this.paginate(
         expand('gradebookExceptions', { courseId, membershipId }),
         { limit: 100 },
       );
-    } catch (err) {
-      log.debug(`No exceptions readable for ${courseId}/${membershipId}`, String(err));
-      return [];
-    }
+
   }
 
 
@@ -748,7 +792,7 @@ export class BlackboardClient {
         if (Array.isArray(qa) && qa.length > 0) return qa;
       }
     } catch (err) {
-      log.debug('toolAttemptDetail read failed; falling back', (err as Error).message);
+      note('assessment details', err);
     }
 
     return this.paginate<BbQuestionAttempt>(expand('attemptAnswers', { courseId, attemptId }), {
@@ -777,7 +821,8 @@ export class BlackboardClient {
     const res = await this.http.json<{ submissionServices?: BbSubmissionService[] }>({
       path: expand('submissionServices', { courseId, columnId }),
     });
-    return res?.submissionServices ?? [];
+    if (!Array.isArray(res?.submissionServices)) throw new BlackboardError('UPSTREAM','Submission services unavailable.');
+    return res.submissionServices;
   }
 
 
@@ -830,7 +875,7 @@ export class BlackboardClient {
     columnId: string,
     userId?: string,
   ): Promise<{
-    submitted: boolean;
+    submitted: boolean | null;
     /** A draft is saved. With `submitted`, it is newer than the submission. */
     draft?: boolean;
     attemptId?: string;
@@ -844,8 +889,10 @@ export class BlackboardClient {
       grades = await this.getColumnGrades(courseId, columnId, userId);
     } catch (err) {
       const code = err instanceof BlackboardError ? err.code : '';
-      // No grade record is the tenant's way of saying "never attempted".
-      if (code === 'NOT_FOUND') return { submitted: false };
+      if (code === 'NOT_FOUND') {
+        note('submission grades', err);
+        return { submitted: null, status: 'GRADE_LOOKUP_UNAVAILABLE' };
+      }
       throw err;
     }
 
@@ -854,6 +901,7 @@ export class BlackboardClient {
 
     const ids = attemptIds(grade);
     if (ids.length === 0) {
+      if (grade.submissionStatus?.status === 'SUBMITTED') return {submitted: null, status: 'REPORTED_SUBMITTED'};
       return { submitted: false, status: grade.status ?? undefined };
     }
 
@@ -862,14 +910,14 @@ export class BlackboardClient {
       return { submitted: false, draft: true, attemptId: draft.id, status: draft.status };
     }
 
-    // An attempt that could not be read still exists, and only one draft can
-    // be open at a time, so it is taken as handed in, as it always was.
+    // A reference alone cannot prove submission.
     const attempt = handedIn[0];
+    if (!attempt) return { submitted: null, status: 'UNVERIFIED', draft: !!draft, attemptId: ids[0] };
     const attemptId = attempt?.id ?? ids.find((id) => id !== draft?.id) ?? ids[0];
 
     let attemptCount: number | undefined;
     if (grade.id) {
-      const rows = await this.listGradeAttempts(courseId, columnId, grade.id).catch(() => []);
+      const rows = await this.listGradeAttempts(courseId, columnId, grade.id).catch(err => { note('attempt count',err); return []; });
       if (rows.length > 0) attemptCount = rows.length;
     }
 
@@ -906,8 +954,12 @@ export class BlackboardClient {
     for (const id of attemptIds(grade)) {
       try {
         const attempt = await this.getAttempt(courseId, id);
-        if (isDraftAttempt(attempt)) draft = attempt;
-        else handedIn.push(attempt);
+        if (attempt?.id !== id || (attempt.courseId && attempt.courseId !== courseId) ||
+            (grade.userId && attempt.userId && attempt.userId !== grade.userId) ||
+            (attempt.gradeId && grade.id && attempt.gradeId !== grade.id)) unreadable++;
+        else if (isDraftAttempt(attempt)) draft = attempt;
+        else if (attempt.attemptReceipt?.receiptId || /^(NEEDS_GRADING|GRADED|COMPLETED|SUBMITTED)$/.test(attempt.status ?? '')) handedIn.push(attempt);
+        else unreadable++;
       } catch {
         unreadable += 1;
       }
@@ -1016,7 +1068,11 @@ export class BlackboardClient {
   }
 
   async getAttempt(courseId: string, attemptId: string): Promise<BbAttempt> {
-    return this.http.json<BbAttempt>({ path: expand('attempt', { courseId, attemptId }) });
+    const result = await this.http.json<BbAttempt>({ path: expand('attempt', { courseId, attemptId }) });
+    if (result?.id !== attemptId || (result.courseId && result.courseId !== courseId) ||
+        (result.userId && result.userId !== await this.selfId()))
+      throw new BlackboardError('FORBIDDEN','Attempt identity mismatch.');
+    return result;
   }
 
   /**
@@ -1039,7 +1095,7 @@ export class BlackboardClient {
   ): Promise<BbAttempt[]> {
     let gradeId = opts.gradeId;
     if (!gradeId) {
-      const grades = await this.getColumnGrades(courseId, columnId, opts.userId).catch(() => []);
+      const grades = await this.getColumnGrades(courseId, columnId, opts.userId);
       gradeId = grades[0]?.id;
     }
     if (!gradeId) return [];
@@ -1053,7 +1109,9 @@ export class BlackboardClient {
     });
 
     // Prefer the lookup bucket; fall back to `results` for tenants that use it.
-    return res?.lookup?.[gradeId] ?? res?.results ?? [];
+    const rows = res?.lookup?.[gradeId] ?? res?.results;
+    if (!Array.isArray(rows)) throw new BlackboardError('UPSTREAM','Attempt lookup unavailable.');
+    return rows;
   }
 
   /** Files submitted with an attempt. */
@@ -1109,20 +1167,31 @@ export class BlackboardClient {
    * on every call. Wider windows are split into 16-day requests and merged;
    * an item on a boundary arrives twice and is kept once.
    */
-  async listTodo(opts: { since: string; until: string; annotateSubmissions?: boolean }): Promise<BbTodoItem[]> {
+  async listTodo(opts: { since: string; until: string; annotateSubmissions?: boolean; onGap?: (code:string) => void }): Promise<BbTodoItem[]> {
     const from = Date.parse(opts.since);
     const to = Date.parse(opts.until);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || to-from>35*TODO_MAX_SPAN_MS)
+      throw new BlackboardError('BAD_INPUT','Invalid or oversized date range.');
     const windows: Array<{ since: string; until: string }> = [];
     for (let start = from; start < to; start += TODO_MAX_SPAN_MS) {
       const end = Math.min(start + TODO_MAX_SPAN_MS, to);
       windows.push({ since: new Date(start).toISOString(), until: new Date(end).toISOString() });
     }
-    // A window that will not parse is passed through, and the server judges it.
-    if (windows.length === 0) windows.push({ since: opts.since, until: opts.until });
-
-    const pages = await Promise.all(
-      windows.map((w) => this.http.json<BbTodoResponse>({ path: expand('todoItems'), query: w })),
-    );
+    const settled = await Promise.allSettled(windows.map(async w => {
+      const page = await this.http.json<BbTodoResponse>({ path: expand('todoItems'), query: w });
+      const lists = [page?.overdueItems, page?.dueTodayItems, page?.futureDueItems];
+      if (!lists.some(Array.isArray) || lists.some(x => x !== undefined && !Array.isArray(x)))
+        throw new BlackboardError('UPSTREAM', 'Missing to-do buckets.');
+      return page;
+    }));
+    const pages = settled.flatMap((result,index) => {
+      if (result.status==='fulfilled') return [result.value];
+      const code=toBlackboardError(result.reason).code;
+      if (opts.onGap) opts.onGap(code);
+      else note('deadline window '+windows[index]!.since,code);
+      return [];
+    });
+    if (!pages.length && settled[0]?.status==='rejected') throw settled[0].reason;
 
     const seen = new Set<string>();
     const tag = (rows: BbTodoItem[] | undefined, bucket: BbTodoItem['_bucket']): BbTodoItem[] =>
@@ -1184,7 +1253,7 @@ export class BlackboardClient {
         })),
       );
     } catch (err) {
-      log.warn('Could not check submission status; leaving to-do buckets as-is', String(err));
+      note('submissions', err);
       return items;
     }
 
@@ -1193,19 +1262,29 @@ export class BlackboardClient {
       const courseId = courseIds[idx];
       if (!courseId) return;
       const status = res.status ?? res.code ?? 200;
-      if (status >= 400) return;
+      if (status >= 300 || !Array.isArray(res.body?.results)) {
+        note('submission grades', 'HTTP_'+status); return;
+      }
+      if (res.body.paging?.nextPage) note('submission grades','LIMIT');
       const listed = new Set((byCourse.get(courseId) ?? []).map((i) => i.column?.id));
       for (const g of res.body?.results ?? []) {
         const columnId = g.columnId ?? g.column?.id;
+        if ((g.courseId && g.courseId !== courseId) || (g.userId && g.userId !== this.http.session.user?.id)) continue;
         if (!columnId || !listed.has(columnId) || attemptIds(g).length === 0) continue;
         checks.push(
-          this.readAttempts(courseId, g).then((r) => (r.handedIn.length > 0 ? columnId : undefined)),
+          this.readAttempts(courseId, g).then(r => {
+            if (r.unreadable) note('submission attempts', 'UNVERIFIED');
+            return r.handedIn.length ? JSON.stringify([courseId,columnId]) : undefined;
+          }),
         );
       }
     });
     const submitted = new Set((await Promise.all(checks)).filter((id): id is string => Boolean(id)));
 
-    return rebucketSubmitted(items, submitted);
+    return items.map(i => {
+      const key=JSON.stringify([i._courseId??i.column?.courseId,i.column?.id]);
+      return (i._bucket==='overdue'||i._bucket==='dueToday') && submitted.has(key) ? {...i,_bucket:'submitted' as const}:i;
+    });
   }
 
   // ── messages ────────────────────────────────────────────────────────────
@@ -1246,7 +1325,9 @@ export class BlackboardClient {
   // ── attendance ──────────────────────────────────────────────────────────
 
   async listAttendance(courseId: string, opts: ListOptions = {}): Promise<BbAttendanceRecord[]> {
-    return this.paginate<BbAttendanceRecord>(expand('attendanceRecords', { courseId }), opts);
+    const rows = await this.paginate<BbAttendanceRecord>(expand('attendanceRecords', { courseId }), opts);
+    const id = await this.selfId();
+    return rows.filter(row => (!row.courseId || row.courseId === courseId) && (!row.userId || row.userId === id));
   }
 
   // ── activity stream ─────────────────────────────────────────────────────
@@ -1313,11 +1394,11 @@ const TODO_MAX_SPAN_MS = 16 * 86_400_000;
 
 /** The distinct attempts a grade record points at, latest first. */
 export function attemptIds(grade: BbGrade): string[] {
-  const ids = [grade.lastAttemptId, grade.firstAttemptId, grade.highestAttemptId];
+  const ids = [grade.lastAttemptId, grade.firstAttemptId, grade.highestAttemptId, grade.lowestAttemptId];
   return [...new Set(ids.filter((id): id is string => Boolean(id)))];
 }
 
-/** A saved, unsent draft. Every other attempt status means it was handed in. */
+/** A saved, unsent draft. Other statuses still require positive submission evidence. */
 export function isDraftAttempt(attempt: Pick<BbAttempt, 'status'>): boolean {
   return attempt.status === 'IN_PROGRESS';
 }

@@ -74,7 +74,7 @@ function encodeChoice(q: BbAssessmentQuestion, answer: LooseAnswer): EncodedAnsw
     });
   }
 
-  const mask = new Array<boolean>(options.length).fill(false);
+  const mask = Array.from(options, () => false);
   const chosen: number[] = [];
 
   const select = (idx: number): void => {

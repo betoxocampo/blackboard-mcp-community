@@ -1,17 +1,19 @@
 #!/usr/bin/env node
+import { configureStudent, validAccount, validPack } from './lib/account.js';
+import { BlackboardError } from './lib/errors.js';
 import { startStdio, SERVER_VERSION } from './server.js';
 import { login } from './auth/login.js';
 import { discoverProfiles, discoverInstances } from './auth/browsers.js';
 import { refreshSession } from './auth/saml.js';
 import { importHar } from './auth/har.js';
 import { Session, logout } from './auth/session.js';
-import { loadConfigOrNull, saveConfig, normaliseBaseUrl } from './config.js';
-import { BlackboardClient, displayName, courseLabel } from './client/index.js';
+import { loadConfigOrNull } from './config.js';
+import { BlackboardClient, courseLabel } from './client/index.js';
 import { HttpClient } from './client/http.js';
 import { expand, loadEndpoints, DEFAULT_ENDPOINTS } from './client/endpoints.js';
 import { toBlackboardError } from './lib/errors.js';
 import { setLogLevel, type LogLevel } from './lib/logger.js';
-import { stateDir, downloadDir } from './lib/paths.js';
+
 import { fmtBytes } from './lib/files.js';
 import { install, CLIENTS, type ClientId } from './install.js';
 
@@ -28,8 +30,10 @@ function parseArgs(argv: string[]): Flags {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg.startsWith('--')) {
-      const [rawKey, inline] = arg.slice(2).split('=');
+      const [rawKey, ...segments] = arg.slice(2).split('=');
+      const inline = segments.length ? segments.join('=') : undefined;
       const key = (rawKey ?? '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+      if (Object.hasOwn(flags,key) || key in Object.prototype) throw new BlackboardError('BAD_INPUT','Duplicate or reserved flag.');
       if (inline !== undefined) {
         flags[key] = inline;
       } else {
@@ -59,20 +63,21 @@ USAGE
   blackboard-mcp-community auth logout [--purge]  Forget the session (--purge also drops the key)
   blackboard-mcp-community har import <file.har>  Learn this tenant's endpoints from a recording
   blackboard-mcp-community doctor                 Diagnose configuration and connectivity
-  blackboard-mcp-community install [client]       Register with an MCP client
+  blackboard-mcp-community install [client]       Show client configuration
+  blackboard-mcp-community check                  Test MCP locally without a login
   blackboard-mcp-community courses                List your courses (quick check)
   blackboard-mcp-community endpoints [filter]     Show the endpoint map
 
 AUTH LOGIN
   By default this reads the session straight out of your signed-in browser -
   no URLs, no cookies, no DevTools. It also captures your institution's
-  identity-provider cookies, which lets the session renew itself silently
-  instead of expiring every few hours.
+  identity-provider cookies. Renewal depends on your institution and may
+  require interactive sign-in.
 
   --url <origin>       Pin a specific instance (otherwise auto-detected)
   --profile <name>     Use a specific browser profile, e.g. --profile "Profile 3"
   --paste              Skip the browser and paste a cURL/Cookie header instead
-  --cookie <text>      Supply that paste non-interactively ($BLACKBOARD_COOKIE)
+  Keep session material out of shell arguments and chat.
   --no-browser         Do not try to open a browser during the paste flow
 
 HAR IMPORT
@@ -83,12 +88,16 @@ HAR IMPORT
 INSTALL
   blackboard-mcp-community install               Show snippets for every known client
   blackboard-mcp-community install cursor --write   Merge into Cursor's config
-  --write              Actually edit the client's config file
+  blackboard-mcp-community install chatgpt --account campus   Private tunnel recipe
+  blackboard-mcp-community install generic --account campus   Generic stdio entry
+  --write              Edit the selected JSON client file
   --allow-writes       Enable academic actions in the entry
 
   Clients: ${Object.keys(CLIENTS).join(', ')}
 
 GLOBAL
+  --account campus     Separate local state for one account. Reuse the name on every command.
+  --pack <name>        all (default), core, campus, planning, materials, marks, work, community
   --log-level <level>  silent | error | warn | info | debug
   --version, --help
 
@@ -119,6 +128,20 @@ async function main(): Promise<number> {
   }
 
   const [command, sub, ...rest] = flags._;
+  if (flags.account !== undefined) validAccount(flags.account);
+  if (flags.pack !== undefined) validPack(flags.pack);
+  if (flags.stateRoot !== undefined && (flags.student !== true || typeof flags.stateRoot !== 'string')) {
+    throw new BlackboardError('BAD_INPUT','A generated student entry requires an absolute state root.');
+  }
+  if (command !== 'install' && (flags.account !== undefined || flags.student !== undefined)) {
+    configureStudent({
+      account: flags.account as string|undefined,
+      root: flags.stateRoot as string|undefined,
+      pack: flags.pack as string|undefined,
+      actions: flags.allowWrites === true,
+    });
+  } else if (flags.pack !== undefined) process.env.BLACKBOARD_MCP_PACK=validPack(flags.pack);
+
 
   switch (command) {
     case undefined:
@@ -136,6 +159,11 @@ async function main(): Promise<number> {
       }
       return harImportCommand(rest[0], flags);
 
+    case 'check': {
+      const { checkInstallation } = await import('./lib/check.js');
+      out(await checkInstallation(flags.pack as string|undefined));
+      return 0;
+    }
     case 'doctor':
       return doctorCommand();
 
@@ -169,27 +197,14 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         paste: flags.paste === true,
         profile: typeof flags.profile === 'string' ? flags.profile : undefined,
       });
-      const { user, baseUrl } = result;
       out('');
-      out(`Signed in as ${displayName(user)} (${user.userName ?? user.id})`);
-      out(`Instance:    ${baseUrl}`);
+      out('Account verified.');
       out(`Imported by: ${result.source === 'browser' ? 'browser (automatic)' : 'manual paste'}`);
       if (result.refreshed) {
         out('             (the browser session had expired and was renewed silently)');
       }
-      out(`Session:     ${stateDir()}/session.enc (encrypted, mode 0600)`);
-      out('');
-      if (result.canAutoRefresh) {
-        out('Auto-refresh: ENABLED. Identity-provider cookies were captured, so this');
-        out('              session will renew itself without asking you again.');
-      } else {
-        out('Auto-refresh: unavailable. This session has no identity-provider cookies,');
-        out('              so it will need a manual sign-in when it expires in a few');
-        out('              hours. Run `blackboard-mcp-community auth login` without --paste to');
-        out('              enable automatic renewal.');
-      }
-      out('');
-      out('Next: `blackboard-mcp-community install` to register with your MCP client.');
+      out(result.canAutoRefresh ? 'Silent renewal verified during login. Future access remains subject to SSO policy.'
+        : 'Silent renewal unverified. Interactive sign-in may be needed after expiry.');
       return 0;
     }
 
@@ -200,21 +215,17 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         out('Not signed in. Run `blackboard-mcp-community auth login`.');
         return 1;
       }
-      out(`Instance:  ${session.baseUrl}`);
-      out(`User:      ${session.user?.displayName ?? '(unknown)'} ${session.user?.userName ? `(${session.user.userName})` : ''}`);
+      out('Last verified renewal: ' + (session.lastVerifiedRenewalAt ?? 'not demonstrated'));
       out(`Captured:  ${session.capturedAt.toISOString()} (${session.ageHours.toFixed(1)}h ago)`);
-      out(`Cookies:   ${(await session.cookieNames()).join(', ')}`);
-      out(`XSRF:      ${session.xsrfToken ? 'present' : 'absent'}`);
       out(`Writes:    ${config.allowWrites ? 'ENABLED' : 'read-only'}`);
-      out(`Downloads: ${config.downloadDir}`);
       out(`Auto-refresh: ${await autoRefreshSummary(session)}`);
 
       try {
         const client = await BlackboardClient.create();
         const secs = await client.sessionSecondsRemaining();
         out(`Expires:   ${secs > 0 ? `in ${Math.round(secs / 60)} min` : 'EXPIRED'}`);
-        const me = await client.whoami();
-        out(`Live check: OK. ${displayName(me)}`);
+        await client.whoami();
+        out('Live check succeeded.');
         return secs > 0 ? 0 : 1;
       } catch (err) {
         out(`Live check: FAILED. ${toBlackboardError(err).describe()}`);
@@ -253,16 +264,17 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         out('Not signed in. Run `blackboard-mcp-community auth login`.');
         return 1;
       }
-      out(`Replaying the SSO chain for ${session.baseUrl}...`);
-      const result = await refreshSession(session);
-      out('');
-      for (const hop of result.hops) out(`  ${hop}`);
-      out('');
+      out('Checking SSO renewal...');
+      const result = await refreshSession(session, {force:true});
+      if (result.adopted) {
+        out('Picked up a newer stored session. This check did not verify renewal.');
+        return 1;
+      }
       if (result.ok) {
         out('Session renewed. No sign-in needed.');
         return 0;
       }
-      out(`Renewal failed: ${result.reason ?? 'unknown'}`);
+      out('Renewal could not be verified.');
       if (result.needsInteractiveLogin) {
         out('');
         out('Your identity provider wants a real sign-in. Open Blackboard in your');
@@ -294,9 +306,7 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
  * there hides the problem until the session expires.
  */
 async function autoRefreshSummary(session: Session): Promise<string> {
-  if (session.idpHosts.length === 0) return 'unavailable (no identity-provider cookies)';
-  if (await session.canAutoRefresh()) return `enabled via ${session.idpHosts.join(', ')}`;
-  return `UNAVAILABLE. No cookies stored for ${session.idpHosts.join(', ')}; run \`blackboard-mcp-community auth login\``;
+  return await session.canAutoRefresh() ? 'provider material present, renewal not guaranteed' : 'provider material unavailable';
 }
 
 async function harImportCommand(file: string | undefined, flags: Flags): Promise<number> {
@@ -366,8 +376,7 @@ async function doctorCommand(): Promise<number> {
   out('');
   out('Environment');
   ok('node', process.version);
-  ok('state dir', stateDir());
-  ok('download dir', downloadDir());
+
 
   out('');
   out('Configuration');
@@ -375,7 +384,7 @@ async function doctorCommand(): Promise<number> {
   if (!config) {
     bad('config', 'no instance configured. Run `blackboard-mcp-community auth login`');
   } else {
-    ok('instance', config.baseUrl);
+    ok('instance', 'configured');
     ok('page size', String(config.pageSize));
     ok('max download', fmtBytes(config.maxDownloadBytes));
     if (config.allowWrites) warn('writes', 'ENABLED: tools may modify Blackboard state');
@@ -402,17 +411,17 @@ async function doctorCommand(): Promise<number> {
     bad('session', 'none stored. Run `blackboard-mcp-community auth login`');
   } else {
     ok('captured', `${session.capturedAt.toISOString()} (${session.ageHours.toFixed(1)}h ago)`);
-    ok('cookies', (await session.cookieNames()).join(', '));
+    ok('stored session', 'present');
     if (!session.xsrfToken) warn('xsrf token', 'absent: write operations will likely fail');
     else ok('xsrf token', 'present');
-    if (await session.canAutoRefresh()) ok('auto-refresh', `via ${session.idpHosts.join(', ')}`);
+    if (await session.canAutoRefresh()) ok('provider material', 'present, renewal not guaranteed');
     else warn('auto-refresh', 'unavailable: the session will expire in a few hours. Run `blackboard-mcp-community auth login`');
     if (config && session.baseUrl !== config.baseUrl) {
-      bad('instance match', `session is for ${session.baseUrl}, config says ${config.baseUrl}`);
+      bad('instance match','different instance');
     }
   }
 
-  if (config && session) {
+  if (config && session && config.baseUrl === session.baseUrl) {
     out('');
     out('Connectivity');
     try {
@@ -422,7 +431,8 @@ async function doctorCommand(): Promise<number> {
         path: expand('self'),
         retries: 0,
       });
-      ok('users/me', `${me.userName ?? me.id} (${Date.now() - started}ms)`);
+      if (!me.id || me.id !== session.user?.id) throw new Error('Unverified identity');
+      ok('users/me', 'verified in '+(Date.now()-started)+'ms');
 
       const client = new BlackboardClient(http, config);
       const secs = await client.sessionSecondsRemaining().catch(() => -1);
@@ -473,15 +483,17 @@ function endpointsCommand(filter: string | undefined): number {
 }
 
 function installCommand(clientArg: string | undefined, flags: Flags): number {
+  if(flags.write && !clientArg) throw new BlackboardError('BAD_INPUT','Specify one JSON client with --write.');
   const opts = {
+    account: flags.account as string|undefined, pack: flags.pack as string|undefined,
     write: flags.write === true,
     allowWrites: flags.allowWrites === true,
   };
 
-  const ids = clientArg ? [clientArg as ClientId] : (Object.keys(CLIENTS) as ClientId[]);
+  const ids = clientArg ? [clientArg as ClientId] : (Object.keys(CLIENTS) as ClientId[]).filter(id=>id!=='chatgpt');
 
   for (const id of ids) {
-    if (!CLIENTS[id]) {
+    if (!Object.hasOwn(CLIENTS,id)) {
       out(`Unknown client "${id}". Known: ${Object.keys(CLIENTS).join(', ')}`);
       return 2;
     }
@@ -512,7 +524,8 @@ main()
   })
   .catch((err) => {
     out('');
-    out(toBlackboardError(err).describe());
+    const error=toBlackboardError(err);
+    out(error.code==='INTERNAL'?'Unexpected local error. Check permissions and installation.':error.describe());
     out('');
     process.exit(1);
   });

@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { getClient, guard, text, table, when, clip, section, relativeDue } from './helpers.js';
+import { getClient, guard, text, table, when, clip } from './helpers.js';
 import { courseLabel, type BbAnnouncement, type Paged } from '../client/index.js';
 import { htmlToText } from '../lib/extract.js';
 import { isAcademicProfile } from '../config.js';
-import { BlackboardError } from '../lib/errors.js';
+import { note } from '../lib/operation.js';
+import { BlackboardError, toBlackboardError } from '../lib/errors.js';
 
 export function registerCommsTools(server: McpServer): void {
   server.registerTool(
@@ -80,11 +81,13 @@ export function registerCommsTools(server: McpServer): void {
         const m = memberships[i]!;
         const label = courseLabel(m.course);
         const status = res.status ?? res.code ?? 200;
-        if (status >= 400 || !res.body) {
+        if (status >= 300 || !Array.isArray(res.body?.results)) {
           failures.push(`${label} (HTTP ${status})`);
           return;
         }
-        for (const a of res.body.results ?? []) {
+        if (res.body.paging?.nextPage) note('announcements','LIMIT');
+        for (const a of res.body.results) {
+          if (a.isDraft || a.courseId && a.courseId!==(m.course?.id??m.courseId)) continue;
           if (args.unreadOnly && a.readStatus?.isRead !== false) continue;
           all.push({ ...a, _courseName: label });
         }
@@ -102,7 +105,7 @@ export function registerCommsTools(server: McpServer): void {
           '',
           `${all.length} announcement(s)${args.unreadOnly ? ' (unread only)' : ''}.`,
           '',
-          all.length ? render(all, args.fullText === true) : '_None._',
+          all.length ? render(all, args.fullText === true) : failures.length ? '_No verifiable matches in successful reads._' : '_None._',
           failures.length ? `\n_Could not read: ${failures.join('; ')}_` : '',
         ].join('\n'),
       );
@@ -127,7 +130,9 @@ export function registerCommsTools(server: McpServer): void {
     guard('bb_activity_stream', async ({ limit, flushCache }) => {
       const client = await getClient();
       const stream = await client.getStream({ flushCache });
-      const entries = stream.sv_streamEntries ?? [];
+      if (!Array.isArray(stream?.sv_streamEntries)) throw new BlackboardError('UPSTREAM','Activity feed unavailable.');
+      if (stream.sv_moreData) note('activity','LIMIT');
+      const entries = stream.sv_streamEntries;
 
       // The stream references courses by id and ships the names in a side-car.
       const names = new Map<string, string>();
@@ -314,8 +319,8 @@ export function registerCommsTools(server: McpServer): void {
     guard('bb_unread_counts', async () => {
       const client = await getClient();
       const [counts, summary] = await Promise.all([
-        client.conversationCounts().catch((err) => ({ error: (err as Error).message })),
-        client.messagesSummary().catch((err) => ({ error: (err as Error).message })),
+        client.conversationCounts().catch(err => { note('unread counters',err); return {error:toBlackboardError(err).code}; }),
+        client.messagesSummary().catch(err => { note('unread counters',err); return {error:toBlackboardError(err).code}; }),
       ]);
 
       return text(

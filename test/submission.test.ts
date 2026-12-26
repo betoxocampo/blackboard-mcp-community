@@ -1,6 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { BlackboardError } from '../dist/lib/errors.js';
 import { BlackboardClient, attemptIds, isDraftAttempt } from '../dist/client/index.js';
 
 const config = {
@@ -37,6 +38,13 @@ const status = (grade: Record<string, unknown> | null, attempts: Record<string, 
 
 describe('submission status', () => {
   // Every shape below was measured on a real gradebook.
+
+  test('a grade resource returning 404 cannot authorize an attempt', async () => {
+    const http = { json: async () => { throw new BlackboardError('NOT_FOUND', 'missing'); } };
+    const client = new BlackboardClient(http as never, config);
+    const result = await client.getSubmissionStatus('_1_1', '_2_1', '_3_1');
+    assert.deepEqual(result, { submitted: null, status: 'GRADE_LOOKUP_UNAVAILABLE' });
+  });
 
   test('a saved draft is not a submission', async () => {
     const s = await status(
@@ -78,9 +86,10 @@ describe('submission status', () => {
     assert.equal((await status(null)).submitted, false);
   });
 
-  test('an attempt that cannot be read is still taken as submitted', async () => {
+  test('an unreadable attempt is unverified and keeps its reference', async () => {
     const s = await status({ id: 'g', lastAttemptId: 'a1' }, {});
-    assert.equal(s.submitted, true);
+    assert.equal(s.submitted, null);
+    assert.equal(s.status, 'UNVERIFIED');
     assert.equal(s.attemptId, 'a1');
   });
 });

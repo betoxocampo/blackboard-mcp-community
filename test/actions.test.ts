@@ -52,7 +52,7 @@ test('Academic actions through MCP with synthetic Blackboard and ChatGPT attachm
   });
   let recipient = 'Profesor',
     corrupt = true,
-    failPost = false;
+    failPost = false, lost = false, posted = false;
   const writes: string[] = [];
   t.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
     if (input.hostname === 'files.oaiusercontent.com') return new Response(input.pathname === '/pdf' ? pdf : docx);
@@ -86,9 +86,13 @@ test('Academic actions through MCP with synthetic Blackboard and ChatGPT attachm
       if (init.method === 'PATCH') {
         const request = JSON.parse(String(init.body));
         assert.equal(request.studentSubmissionFiles.length, 1);
-        if (request.status === 'NEEDS_GRADING')
+        if (request.status === 'NEEDS_GRADING') {
+          posted = true;
+          if (lost) throw Object.assign(new Error('disconnected'), {code:'ECONNRESET'});
           return Response.json({ id: draft.id, attemptReceipt: { receiptId: 'receipt' } });
+        }
       }
+      if (lost && posted) return Response.json({id:draft.id,status:'NEEDS_GRADING',attemptReceipt:{receiptId:'recovered'}});
       return Response.json({ ...draft, studentSubmissionFiles: [{ fileName: 'test.pdf', id: '_80_1' }] });
     }
     throw Error('unexpected ' + path);
@@ -138,6 +142,8 @@ test('Academic actions through MCP with synthetic Blackboard and ChatGPT attachm
   await confirm(uncertain.actionId, true);
   await confirm(uncertain.actionId, true);
   assert.equal(writes.length, before + 1);
+  await call('bb_prepare_message', { ...msg, text: 'Falla' }, true);
+  assert.equal(writes.length, before + 1);
   const stage = (ext: string) =>
     call('bb_stage_document', {
       file: { file_name: 'test.' + ext, file_id: 'file_id', download_url: 'https://files.oaiusercontent.com/' + ext },
@@ -157,6 +163,18 @@ test('Academic actions through MCP with synthetic Blackboard and ChatGPT attachm
   const ok = await call('bb_prepare_assignment', { courseId, contentId, documentId: file.documentId });
   assert.equal((await confirm(ok.actionId)).receiptId, 'receipt');
   assert.equal(writes.filter((x) => x.startsWith('PATCH /gradebook')).length, 3);
+  // Simulate a second independent tenant run with lost final acknowledgement.
+  store((db) => db.exec("DELETE FROM actions WHERE kind='assignment'"));
+  lost = true;
+  posted = false;
+  const retry = await call('bb_prepare_assignment', { courseId, contentId, documentId:file.documentId });
+  assert.equal((await confirm(retry.actionId)).receiptId, 'recovered');
+  await confirm(retry.actionId,true);
+  assert.equal(writes.filter(x=>x.startsWith('PATCH /gradebook')).length,5);
+  assert.throws(()=>prepare('one','message','expired',{},Date.now()-1));
+  const expired=prepare('one','message','after-preview',{});
+  store(db=>db.prepare("UPDATE actions SET expires=0 WHERE id=?").run(expired.actionId));
+  assert.throws(()=>pending('one',expired.actionId));
   const p = prepare('one', 'message', 'user', { text: 'one' });
   assert.throws(() => pending('two', p.actionId));
   assert.throws(() => claim('one', p.actionId, 'tampered'));

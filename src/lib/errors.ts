@@ -12,6 +12,7 @@ export type ErrorCode =
   | 'RATE_LIMITED'
   | 'UPSTREAM'
   | 'NETWORK'
+  | 'CANCELLED'
   | 'BAD_INPUT'
   | 'UNSUPPORTED'
   | 'INTERNAL';
@@ -65,7 +66,7 @@ export function toBlackboardError(err: unknown): BlackboardError {
   if (err instanceof Error) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code && ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT'].includes(code)) {
-      return new BlackboardError('NETWORK', err.message, {
+      return new BlackboardError('NETWORK', 'Connection to Blackboard failed.', {
         hint: 'Check your network connection and that the Blackboard host is reachable.',
         cause: err,
       });

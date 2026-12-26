@@ -2,7 +2,7 @@ import { CookieJar, Cookie } from 'tough-cookie';
 import { z } from 'zod';
 import { readSecret, writeSecret, purgeSecret, storedRevision } from './store.js';
 import { notAuthenticated, BlackboardError } from '../lib/errors.js';
-import { log, redact } from '../lib/logger.js';
+import { log } from '../lib/logger.js';
 
 /**
  * Cookies Blackboard Learn actually relies on. We keep the whole jar, but these
@@ -63,6 +63,8 @@ export class Session {
   // A newly imported login is unbound. Once loaded or persisted, the session
   // must follow the stored file, including logout and account changes.
   private revision?: string;
+
+  get stored() { return this.revision !== undefined; }
 
   static async load(): Promise<Session> {
     const revision = storedRevision();
@@ -230,7 +232,7 @@ export class Session {
         hint: `Expected one of ${REQUIRED_COOKIE_CANDIDATES.join(' or ')}. Found: ${names.join(', ') || '(none)'}. Make sure you copied the cookies from a request to ${this.baseUrl} while signed in.`,
       });
     }
-    log.debug('Session cookies', { names, xsrf: this.xsrfToken ? redact(this.xsrfToken) : null });
+    log.debug('Session cookies checked');
   }
 
   /**

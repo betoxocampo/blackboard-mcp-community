@@ -9,7 +9,7 @@ import {
 } from '../client/index.js';
 import { expand } from '../client/endpoints.js';
 import { assignmentBriefOf } from '../lib/brief.js';
-import { digest, ownerKey, requireCondition } from '../lib/academic-store.js';
+import { checkpoint, digest, ownerKey, requireCondition } from '../lib/academic-store.js';
 import { documentById, limitedBytes } from './documents.js';
 
 export const bbId = z.string().regex(/^_\d+_\d+$/);
@@ -99,14 +99,20 @@ async function inspectAssignment(client: Client, owner: string, input: z.infer<t
   );
   const column = await client.getGradeColumn(courseId, columnId);
   requireCondition(
-    column.id === columnId &&
+    column.id === columnId && (!column.courseId || column.courseId === courseId) &&
+      !column.deleted && column.visible !== false &&
       (!column.contentId || column.contentId === contentId) &&
       column.scoreProviderHandle === 'resource/x-bb-assessment',
     'La columna de calificación no coincide.',
   );
+  const due = brief.dueDate ?? column.dueDate;
+  requireCondition(!due || (Number.isFinite(Date.parse(due)) &&
+    (!brief.dueDate || !column.dueDate || Date.parse(brief.dueDate) === Date.parse(column.dueDate)) &&
+    (Date.parse(due) > Date.now() || !(brief.lateAttemptsBlocked || brief.dueDateEnforced || column.enforceDueDate))),
+    'Fecha contradictoria, no válida o vencida con restricción.');
   const prior = await client.getSubmissionStatus(courseId, columnId);
   requireCondition(
-    !prior.submitted && !prior.draft && !prior.attemptId && (!prior.status || prior.status === 'NOT_ATTEMPTED'),
+    prior.submitted === false && !prior.draft && !prior.attemptId && (!prior.status || prior.status === 'NOT_ATTEMPTED'),
     'Ya hay una entrega, borrador o intento. Revísalo en Blackboard.',
   );
   const file = documentId ? documentById(owner, documentId).metadata : undefined;
@@ -114,11 +120,11 @@ async function inspectAssignment(client: Client, owner: string, input: z.infer<t
     kind: 'assignment' as const,
     columnId,
     title: brief.title,
-    due: brief.dueDate,
-    late: brief.dueDate ? Date.parse(brief.dueDate) < Date.now() : null,
+    due,
+    late: due ? Date.parse(due) < Date.now() : null,
     attempts: brief.attemptsAllowed,
     file,
-    revision: digest(JSON.stringify([item.modifiedDate, brief])),
+    revision: digest(JSON.stringify([item.modifiedDate, brief, column.enforceDueDate, column.multipleAttempts])),
     warning: 'Se iniciará un intento y se entregará para calificación.',
   };
 }
@@ -143,7 +149,7 @@ async function inspectMessage(client: Client, userId: string, input: z.infer<typ
       path: expand('conversation', ids),
     });
     requireCondition(
-      thread.id === conversationId && thread.canBeRepliedTo === true,
+      thread.id === conversationId && (!thread.courseId || thread.courseId === courseId) && thread.canBeRepliedTo === true,
       'El hilo no permite respuestas o faltan permisos.',
     );
     const page = await client.http.json<Paged<BbUser>>({
@@ -159,7 +165,8 @@ async function inspectMessage(client: Client, userId: string, input: z.infer<typ
         !page.paging?.nextPage &&
         (page.paging?.count ?? 0) <= page.results.length &&
         (!thread.participantIds ||
-          thread.participantIds.every((id) => id === userId || people.some((p) => p.id === id))),
+          (thread.participantIds.every((id) => id === userId || people.some((p) => p.id === id)) &&
+           people.every(p => thread.participantIds!.includes(p.id)))),
       'No se pudo verificar la lista completa de participantes.',
     );
     return {
@@ -190,7 +197,7 @@ async function inspectMessage(client: Client, userId: string, input: z.infer<typ
 
 export async function inspect(client: Client, owner: string, userId: string, input: Action) {
   const course = await client.getCourse(input.courseId);
-  requireCondition(course.id === input.courseId && course.isAvailable !== false, 'Curso no disponible.');
+  requireCondition(course.id === input.courseId && course.isAvailable !== false && !course.isClosed, 'Curso no disponible.');
   const destination =
     'contentId' in input
       ? await inspectAssignment(client, owner, assignmentSchema.parse(input))
@@ -202,7 +209,7 @@ function richText(text: string) {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/\r?\n/g, '<br>');
 }
 
-async function submit(client: Client, owner: string, input: z.infer<typeof assignmentSchema>, columnId: string) {
+async function submit(client: Client, owner: string, actionId: string, input: z.infer<typeof assignmentSchema>, columnId: string) {
   const { courseId, documentId } = input;
   const text = richText(input.text ?? '');
   const file = documentId ? documentById(owner, documentId) : undefined;
@@ -217,14 +224,14 @@ async function submit(client: Client, owner: string, input: z.infer<typeof assig
       query: { expand: 'mimeType,isMedia' },
       body: form,
     });
-    requireCondition(upload?.fileLocation && upload.fileName === name && !upload.hasErrors, 'No se verificó la carga.');
+    requireCondition(upload?.fileLocation && upload.fileName === name && (upload.fileSize === undefined || upload.fileSize === size) && !upload.hasErrors, 'No se verificó la carga.');
     files = [{ fileLocation: upload.fileLocation, fileName: name, mimeType: mime, fileSize: size }];
   }
   const draft = await client.createDraftAttempt(courseId, columnId);
   const attemptId = bbId.parse(draft.id);
   requireCondition(
     draft.status === 'IN_PROGRESS' &&
-      !draft.groupAttemptId &&
+      (!draft.courseId || draft.courseId === courseId) && (!draft.userId || draft.userId === await client.selfId()) && !draft.groupAttemptId &&
       !draft.studentSubmissionFiles?.length &&
       !draft.studentSubmission?.rawText &&
       !draft.toolAttemptDetail?.['resource/x-bb-assessment']?.questionAttempts?.length,
@@ -248,6 +255,9 @@ async function submit(client: Client, owner: string, input: z.infer<typeof assig
     const bytes = await limitedBytes((await client.http.request({ path })).body);
     requireCondition(digest(bytes) === file.metadata.sha256, 'El documento recuperado difiere del autorizado.');
   }
+  // Persist only the exact verified draft reference before crossing the final
+  // write boundary. A crash after this point permits a read, never a replay.
+  checkpoint(owner, actionId, { courseId, columnId, attemptId, sha256: file?.metadata.sha256 });
   const result = await client.writeAttempt(courseId, attemptId, { text, files, submit: true });
   const receipt = result.attemptReceipt;
   requireCondition(
@@ -263,11 +273,11 @@ async function submit(client: Client, owner: string, input: z.infer<typeof assig
   };
 }
 
-export async function deliver(client: Client, owner: string, preview: Awaited<ReturnType<typeof inspect>>) {
+export async function deliver(client: Client, owner: string, actionId: string, preview: Awaited<ReturnType<typeof inspect>>) {
   const { input, destination } = preview;
   if ('contentId' in input) {
     requireCondition(destination.kind === 'assignment', 'Tipo incorrecto.');
-    return submit(client, owner, input, destination.columnId);
+    return submit(client, owner, actionId, input, destination.columnId);
   }
   const { courseId, conversationId, recipientId, forumId, parentId } = input;
   const body = { rawText: richText(input.text) };
@@ -281,6 +291,7 @@ export async function deliver(client: Client, owner: string, preview: Awaited<Re
     : conversationId
       ? { body, isRead: false, subject: '' }
       : { participantIds: [recipientId], messages: [{ body }], canBeRepliedTo: true };
+  checkpoint(owner, actionId, {courseId,conversationId,forumId,parentId});
   const result = await client.http.json<{ id: string; conversationId?: string; forumId?: string }>({
     method: 'POST',
     path,
