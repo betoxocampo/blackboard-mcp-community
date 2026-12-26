@@ -4,7 +4,7 @@ This MIT-licensed fork of [felipedias-ie/blackboard-mcp](https://github.com/feli
 
 ## Download the student edition
 
-Download the [compiled ZIP](https://github.com/betoxocampo/blackboard-mcp-community/releases/tag/v0.7.0), verify its SHA-256 checksum and extract it to a private permanent folder. Install Node.js 26 with npm. Open a terminal in the folder and run `node setup.mjs`. It installs locked dependencies with lifecycle scripts disabled and checks the local MCP protocol without signing in. Run `node dist/cli.js check` to repeat this check.
+Download the [compiled ZIP](https://github.com/betoxocampo/blackboard-mcp-community/releases/latest), verify its SHA-256 checksum and extract it to a private permanent folder. Install Node.js 26 with npm. Open a terminal in the folder and run `node setup.mjs`. It installs locked dependencies with lifecycle scripts disabled and checks the local MCP protocol without signing in. Run `node dist/cli.js check` to repeat this check.
 
 Sign in through your own browser. Replace the example domain with your institution’s HTTPS origin. Use the same local account name on every command. Choose one client.
 
@@ -22,7 +22,7 @@ Use the [private tunnel instructions](chatgpt.md) for ChatGPT. For other clients
 Use Node 26 and pnpm 10.34.9. Keep the previous checkout, client entry and private state until the new version passes the offline checks.
 
 ```sh
-git clone --branch v0.7.0 https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
+git clone --branch v0.7.1 https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
 cd student-candidate
 git rev-parse HEAD
 pnpm install --frozen-lockfile --ignore-scripts

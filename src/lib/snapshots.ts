@@ -1,4 +1,5 @@
 import type { BlackboardClient } from '../client/index.js';
+import { BlackboardError } from './errors.js';
 import { checkSignal, operation, type Observation } from './operation.js';
 
 interface Slot {
@@ -26,21 +27,23 @@ export async function snapshot<T>(
   ttl: number,
   accept: (value: T) => boolean,
   refresh = false,
-) {
+): Promise<{ value: T; cached: boolean; observedAt: string; ageMs: number; issues: Observation[] }> {
   const { http } = client;
   await http.adoptStoredSession();
-  const { jar, user } = http.session;
+  const { jar } = http.session;
+  const userId = http.session.user?.id;
   const epoch = http.generation;
   const parent = operation.getStore();
   checkSignal(parent?.signal);
   let scope = partitions.get(client);
-  if (!scope || scope.jar !== jar || scope.user !== user?.id || scope.epoch !== epoch) {
-    scope = { jar, user: user?.id, epoch, slots: new Map() };
+  if (!scope || scope.jar !== jar || scope.user !== userId || scope.epoch !== epoch) {
+    scope = { jar, user: userId, epoch, slots: new Map() };
     partitions.set(client, scope);
   }
   const { slots } = scope;
   let slot = slots.get(key);
-  if (slot?.complete && (refresh || Date.now() - slot.started >= ttl)) slot = undefined;
+  if (slot?.complete && (refresh || Date.now() < slot.started || Date.now() - slot.started >= ttl))
+    slot = undefined;
   const cached = slot?.complete ?? false;
   if (!slot || slot.controller.signal.aborted) {
     const controller = new AbortController();
@@ -62,11 +65,11 @@ export async function snapshot<T>(
         if (
           issues.length ||
           !accept(value) ||
-          !user?.id ||
+          !userId ||
           controller.signal.aborted ||
           http.session.jar !== jar ||
           http.generation !== epoch ||
-          http.session.user?.id !== user.id
+          http.session.user?.id !== userId
         )
           remove();
         if (slots.get(key) === entry) {
@@ -107,6 +110,17 @@ export async function snapshot<T>(
       : await slot.promise;
     await http.adoptStoredSession();
     checkSignal(signal);
+    // Authentication can change between looking up an entry and handing it back.
+    // Never serve a previous session's cache after observing a replacement.
+    if (userId && http.session.user?.id !== userId) {
+      throw new BlackboardError(
+        'NOT_AUTHENTICATED',
+        'Account changed while reading. Verify the current account.',
+      );
+    }
+    if (cached && (http.generation !== epoch || http.session.jar !== jar)) {
+      return await snapshot(client, key, load, ttl, accept, true);
+    }
     parent?.issues.push(...slot.issues);
     return {
       value: structuredClone(result as T),

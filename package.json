@@ -1,6 +1,6 @@
 {
   "name": "blackboard-mcp-community",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Student MCP server for Blackboard Learn Ultra. Read-only by default. Based on felipedias-ie/blackboard-mcp and its contributors.",
   "keywords": [
     "blackboard",

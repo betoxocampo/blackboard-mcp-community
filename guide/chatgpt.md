@@ -15,7 +15,7 @@ Descomprime el ZIP de la versión en una carpeta privada permanente y abre una t
 
 ```sh
 node setup.mjs
-node dist/cli.js auth login --account campus --url https://your-campus.example.edu
+node dist/cli.js auth login --account campus --url https://tu-universidad.example.edu
 node dist/cli.js auth status --account campus
 node dist/cli.js install chatgpt --account campus
 ```
@@ -46,7 +46,7 @@ export CONTROL_PLANE_API_KEY
 |---|---|
 | No aparece Tunnel | Confirma la asociación y los permisos de ChatGPT y Platform por separado. Si no tienes acceso, usa `install generic` en un cliente stdio |
 | No existe init | Descarga el cliente completo para tu sistema |
-| El conector muestra una versión anterior | Comprueba la ruta del perfil, el proceso activo y actualiza el catálogo del conector |
+| El conector muestra una versión anterior | Comprueba la ruta y el proceso. Si ya actualizaste el catálogo del conector y confirmaste los cambios, abre una conversación nueva |
 | El estado indica que falta la cuenta | Ejecuta el login con el mismo usuario del sistema, raíz de estado y nombre de cuenta del perfil |
 | Se supera el límite del cliente | Genera otra entrada con `--pack core` o un solo grupo y actualiza el catálogo |
 | La sesión vence | Completa el acceso institucional normal y vuelve a importar la sesión cuando el proveedor lo requiera |

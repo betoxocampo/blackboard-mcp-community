@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { configureStudent, validAccount, validPack } from './lib/account.js';
-import { BlackboardError } from './lib/errors.js';
+import { readHealthStatus } from './tools/health.js';
 import { startStdio, SERVER_VERSION } from './server.js';
 import { login } from './auth/login.js';
 import { discoverProfiles, discoverInstances } from './auth/browsers.js';
@@ -11,7 +11,7 @@ import { loadConfigOrNull } from './config.js';
 import { BlackboardClient, courseLabel } from './client/index.js';
 import { HttpClient } from './client/http.js';
 import { expand, loadEndpoints, DEFAULT_ENDPOINTS } from './client/endpoints.js';
-import { toBlackboardError } from './lib/errors.js';
+import { BlackboardError, toBlackboardError } from './lib/errors.js';
 import { setLogLevel, type LogLevel } from './lib/logger.js';
 
 import { fmtBytes } from './lib/files.js';
@@ -25,29 +25,69 @@ interface Flags {
   [key: string]: string | boolean | string[] | undefined;
 }
 
+const valueFlags = new Set(['url', 'profile', 'account', 'cookie', 'pack', 'state-root', 'log-level']);
+const switches = new Set([
+  'version',
+  'help',
+  'student',
+  'allow-writes',
+  'write',
+  'purge',
+  'paste',
+  'no-browser',
+  'no-session',
+  'verbose',
+]);
+const allowedOptions: Record<string, string[]> = {
+  serve: ['student', 'stateRoot', 'pack', 'allowWrites'],
+  check: ['pack', 'allowWrites'],
+  install: ['write', 'allowWrites', 'pack'],
+  'auth login': ['url', 'profile', 'paste', 'cookie', 'noBrowser'],
+  'auth logout': ['purge'],
+  'har import': ['url', 'noSession', 'verbose'],
+};
+
 function parseArgs(argv: string[]): Flags {
   const flags: Flags = { _: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg.startsWith('--')) {
-      const [rawKey, ...segments] = arg.slice(2).split('=');
-      const inline = segments.length ? segments.join('=') : undefined;
-      const key = (rawKey ?? '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
-      if (Object.hasOwn(flags,key) || key in Object.prototype) throw new BlackboardError('BAD_INPUT','Duplicate or reserved flag.');
-      if (inline !== undefined) {
-        flags[key] = inline;
-      } else {
-        const next = argv[i + 1];
-        if (next && !next.startsWith('--')) {
-          flags[key] = next;
-          i += 1;
-        } else {
-          flags[key] = true;
-        }
-      }
-    } else {
+    if (!arg.startsWith('--')) {
       flags._.push(arg);
+      continue;
     }
+    const [raw = '', ...parts] = arg.slice(2).split('=');
+    if (!valueFlags.has(raw) && !switches.has(raw)) {
+      throw new BlackboardError('BAD_INPUT', 'Unknown option. Use --help to check the spelling.');
+    }
+    const key = raw.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+    if (Object.hasOwn(flags, key)) throw new BlackboardError('BAD_INPUT', 'Duplicate option --' + raw);
+    if (switches.has(raw)) {
+      if (parts.length) throw new BlackboardError('BAD_INPUT', 'Use --' + raw + ' without a value.');
+      flags[key] = true;
+      continue;
+    }
+    const value = parts.length ? parts.join('=') : argv[++i];
+    if (!value?.trim() || value.startsWith('--'))
+      throw new BlackboardError('BAD_INPUT', 'Missing value for --' + raw);
+    flags[key] = value;
+  }
+  const [command = 'serve', sub] = flags._;
+  const target = command === 'auth' || command === 'har' ? command + ' ' + sub : command;
+  const allowed = new Set([
+    '_',
+    'help',
+    'version',
+    'account',
+    'logLevel',
+    ...(Object.hasOwn(allowedOptions, target) ? allowedOptions[target]! : []),
+  ]);
+  if (Object.keys(flags).some((key) => !allowed.has(key))) {
+    throw new BlackboardError('BAD_INPUT', 'This option does not apply to that command. Check --help.');
+  }
+  const max = command === 'har' ? 3 : ['auth', 'install', 'endpoints'].includes(command) ? 2 : 1;
+  if (flags._.length > max) throw new BlackboardError('BAD_INPUT', 'Too many arguments. Check --help.');
+  if (flags.logLevel && !['silent', 'error', 'warn', 'info', 'debug'].includes(String(flags.logLevel))) {
+    throw new BlackboardError('BAD_INPUT', 'Invalid log level.');
   }
   return flags;
 }
@@ -64,7 +104,7 @@ USAGE
   blackboard-mcp-community har import <file.har>  Learn this tenant's endpoints from a recording
   blackboard-mcp-community doctor                 Diagnose configuration and connectivity
   blackboard-mcp-community install [client]       Show client configuration
-  blackboard-mcp-community check                  Test MCP locally without a login
+  blackboard-mcp-community check [--allow-writes] Test the selected catalog offline without sending anything
   blackboard-mcp-community courses                List your courses (quick check)
   blackboard-mcp-community endpoints [filter]     Show the endpoint map
 
@@ -76,9 +116,9 @@ AUTH LOGIN
 
   --url <origin>       Pin a specific instance (otherwise auto-detected)
   --profile <name>     Use a specific browser profile, e.g. --profile "Profile 3"
-  --paste              Skip the browser and paste a cURL/Cookie header instead
+  --paste              Paste a cURL/Cookie header instead of importing a browser session
   Keep session material out of shell arguments and chat.
-  --no-browser         Do not try to open a browser during the paste flow
+  --no-browser         Use manual input without reading or opening a browser
 
 HAR IMPORT
   --url <origin>       Override the auto-detected instance
@@ -86,7 +126,7 @@ HAR IMPORT
   --verbose            List every unmapped endpoint found
 
 INSTALL
-  blackboard-mcp-community install               Show snippets for every known client
+  blackboard-mcp-community install               Show local client configurations
   blackboard-mcp-community install cursor --write   Merge into Cursor's config
   blackboard-mcp-community install chatgpt --account campus   Private tunnel recipe
   blackboard-mcp-community install generic --account campus   Generic stdio entry
@@ -129,19 +169,25 @@ async function main(): Promise<number> {
 
   const [command, sub, ...rest] = flags._;
   if (flags.account !== undefined) validAccount(flags.account);
+  const serving = !command || command === 'serve';
+  if (serving && flags.pack === undefined && process.env.BLACKBOARD_MCP_PACK) {
+    flags.pack = validPack(process.env.BLACKBOARD_MCP_PACK);
+  }
   if (flags.pack !== undefined) validPack(flags.pack);
   if (flags.stateRoot !== undefined && (flags.student !== true || typeof flags.stateRoot !== 'string')) {
-    throw new BlackboardError('BAD_INPUT','A generated student entry requires an absolute state root.');
+    throw new BlackboardError('BAD_INPUT', 'A generated student entry requires an absolute state root.');
   }
-  if (command !== 'install' && (flags.account !== undefined || flags.student !== undefined)) {
+  if (
+    command !== 'install' &&
+    (flags.account !== undefined || flags.student !== undefined || (serving && flags.allowWrites))
+  ) {
     configureStudent({
-      account: flags.account as string|undefined,
-      root: flags.stateRoot as string|undefined,
-      pack: flags.pack as string|undefined,
+      account: flags.account as string | undefined,
+      root: flags.stateRoot as string | undefined,
+      pack: flags.pack as string | undefined,
       actions: flags.allowWrites === true,
     });
-  } else if (flags.pack !== undefined) process.env.BLACKBOARD_MCP_PACK=validPack(flags.pack);
-
+  } else if (flags.pack !== undefined) process.env.BLACKBOARD_MCP_PACK = validPack(flags.pack);
 
   switch (command) {
     case undefined:
@@ -161,7 +207,7 @@ async function main(): Promise<number> {
 
     case 'check': {
       const { checkInstallation } = await import('./lib/check.js');
-      out(await checkInstallation(flags.pack as string|undefined));
+      out(await checkInstallation(flags.pack as string | undefined, flags.allowWrites === true));
       return 0;
     }
     case 'doctor':
@@ -181,7 +227,7 @@ async function main(): Promise<number> {
       return 0;
 
     default:
-      out(`Unknown command "${command}".\n`);
+      out('Unknown command.');
       out(HELP);
       return 2;
   }
@@ -203,8 +249,11 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
       if (result.refreshed) {
         out('             (the browser session had expired and was renewed silently)');
       }
-      out(result.canAutoRefresh ? 'Silent renewal verified during login. Future access remains subject to SSO policy.'
-        : 'Silent renewal unverified. Interactive sign-in may be needed after expiry.');
+      out(
+        result.canAutoRefresh
+          ? 'Silent renewal verified during login. Future access remains subject to SSO policy.'
+          : 'Silent renewal unverified. Interactive sign-in may be needed after expiry.',
+      );
       return 0;
     }
 
@@ -220,17 +269,18 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
       out(`Writes:    ${config.allowWrites ? 'ENABLED' : 'read-only'}`);
       out(`Auto-refresh: ${await autoRefreshSummary(session)}`);
 
-      try {
-        const client = await BlackboardClient.create();
-        const secs = await client.sessionSecondsRemaining();
-        out(`Expires:   ${secs > 0 ? `in ${Math.round(secs / 60)} min` : 'EXPIRED'}`);
-        await client.whoami();
-        out('Live check succeeded.');
-        return secs > 0 ? 0 : 1;
-      } catch (err) {
-        out(`Live check: FAILED. ${toBlackboardError(err).describe()}`);
+      const health = await readHealthStatus();
+      if (health.authentication !== 'valid') {
+        out('Identity could not be verified (' + health.probeErrors.join(', ') + ').');
         return 1;
       }
+      out('Identity verified.');
+      if (health.ttlSeconds === null) {
+        out('Session lifetime unavailable (' + health.probeErrors.join(', ') + ').');
+      } else {
+        out('Expires in approximately ' + Math.ceil(health.ttlSeconds / 60) + ' min.');
+      }
+      return 0;
     }
 
     case 'browsers': {
@@ -265,7 +315,7 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
         return 1;
       }
       out('Checking SSO renewal...');
-      const result = await refreshSession(session, {force:true});
+      const result = await refreshSession(session, { force: true });
       if (result.adopted) {
         out('Picked up a newer stored session. This check did not verify renewal.');
         return 1;
@@ -306,7 +356,9 @@ async function authCommand(sub: string | undefined, flags: Flags): Promise<numbe
  * there hides the problem until the session expires.
  */
 async function autoRefreshSummary(session: Session): Promise<string> {
-  return await session.canAutoRefresh() ? 'provider material present, renewal not guaranteed' : 'provider material unavailable';
+  return (await session.canAutoRefresh())
+    ? 'provider material present, renewal not guaranteed'
+    : 'provider material unavailable';
 }
 
 async function harImportCommand(file: string | undefined, flags: Flags): Promise<number> {
@@ -377,7 +429,6 @@ async function doctorCommand(): Promise<number> {
   out('Environment');
   ok('node', process.version);
 
-
   out('');
   out('Configuration');
   const config = loadConfigOrNull();
@@ -415,9 +466,9 @@ async function doctorCommand(): Promise<number> {
     if (!session.xsrfToken) warn('xsrf token', 'absent: write operations will likely fail');
     else ok('xsrf token', 'present');
     if (await session.canAutoRefresh()) ok('provider material', 'present, renewal not guaranteed');
-    else warn('auto-refresh', 'unavailable: the session will expire in a few hours. Run `blackboard-mcp-community auth login`');
+    else warn('auto-refresh', 'unavailable. Interactive sign-in may be needed after expiration.');
     if (config && session.baseUrl !== config.baseUrl) {
-      bad('instance match','different instance');
+      bad('instance match', 'different instance');
     }
   }
 
@@ -432,7 +483,7 @@ async function doctorCommand(): Promise<number> {
         retries: 0,
       });
       if (!me.id || me.id !== session.user?.id) throw new Error('Unverified identity');
-      ok('users/me', 'verified in '+(Date.now()-started)+'ms');
+      ok('users/me', 'verified in ' + (Date.now() - started) + 'ms');
 
       const client = new BlackboardClient(http, config);
       const secs = await client.sessionSecondsRemaining().catch(() => -1);
@@ -483,21 +534,35 @@ function endpointsCommand(filter: string | undefined): number {
 }
 
 function installCommand(clientArg: string | undefined, flags: Flags): number {
-  if(flags.write && !clientArg) throw new BlackboardError('BAD_INPUT','Specify one JSON client with --write.');
+  if (flags.write && !clientArg)
+    throw new BlackboardError('BAD_INPUT', 'Specify one JSON client with --write.');
   const opts = {
-    account: flags.account as string|undefined, pack: flags.pack as string|undefined,
+    account: flags.account as string | undefined,
+    pack: flags.pack as string | undefined,
     write: flags.write === true,
     allowWrites: flags.allowWrites === true,
   };
 
-  const ids = clientArg ? [clientArg as ClientId] : (Object.keys(CLIENTS) as ClientId[]).filter(id=>id!=='chatgpt');
+  const ids = clientArg
+    ? [clientArg as ClientId]
+    : (Object.keys(CLIENTS) as ClientId[]).filter((id) => id !== 'chatgpt');
 
   for (const id of ids) {
-    if (!Object.hasOwn(CLIENTS,id)) {
-      out(`Unknown client "${id}". Known: ${Object.keys(CLIENTS).join(', ')}`);
+    if (!Object.hasOwn(CLIENTS, id)) {
+      out(`Unknown client. Known: ${Object.keys(CLIENTS).join(', ')}`);
       return 2;
     }
+    if (opts.write && CLIENTS[id].format === 'toml') {
+      throw new BlackboardError(
+        'BAD_INPUT',
+        'TOML needs a manual merge. Run install codex without --write to see the entry.',
+      );
+    }
     const result = install(id, opts);
+    if (clientArg === 'generic') {
+      process.stdout.write(result.snippet + '\n');
+      return 0;
+    }
     out('');
     out(`### ${result.client.label}${result.client.projectScoped ? ' (project-scoped)' : ''}`);
     if (result.path) out(`Config: ${result.path}`);
@@ -524,8 +589,12 @@ main()
   })
   .catch((err) => {
     out('');
-    const error=toBlackboardError(err);
-    out(error.code==='INTERNAL'?'Unexpected local error. Check permissions and installation.':error.describe());
+    const error = toBlackboardError(err);
+    out(
+      error.code === 'INTERNAL'
+        ? 'Unexpected local error. Check permissions and installation.'
+        : error.describe(),
+    );
     out('');
     process.exit(1);
   });

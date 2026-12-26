@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { validPack } from './account.js';
 import { BlackboardError } from './errors.js';
 
-export async function checkInstallation(pack = 'all') {
+export async function checkInstallation(pack = 'all', actions = false) {
   validPack(pack);
   const tmp = mkdtempSync(join(tmpdir(), 'blackboard-check-'));
   const client = new Client({ name: 'student-preflight', version: '1' });
@@ -24,6 +24,7 @@ export async function checkInstallation(pack = 'all') {
         'offline',
         '--pack',
         pack,
+        ...(actions ? ['--allow-writes'] : []),
       ],
       env: { HOME: tmp, USERPROFILE: tmp, BLACKBOARD_MCP_LOG_LEVEL: 'silent', PATH: tmp },
       stderr: 'ignore',
@@ -34,7 +35,11 @@ export async function checkInstallation(pack = 'all') {
     do {
       const page = await client.listTools({ cursor });
       for (const tool of page.tools) {
-        if (!tool.annotations?.readOnlyHint || tools.has(tool.name)) throw new Error();
+        if ((!actions && !tool.annotations?.readOnlyHint) || tools.has(tool.name)) throw new Error();
+        if (
+          /^bb_(raw_request|batch_request|start_quiz|submit_quiz|submit_assignment|save_quiz)/.test(tool.name)
+        )
+          throw new Error();
         tools.add(tool.name);
       }
       cursor = page.nextCursor;
@@ -42,10 +47,13 @@ export async function checkInstallation(pack = 'all') {
     const result = await client.callTool({ name: 'bb_health_status', arguments: {} });
     if (
       !tools.has('bb_daily_summary') ||
+      tools.has('bb_confirm_action') !== actions ||
+      tools.has('bb_prepare_assignment') !== actions ||
+      (result.structuredContent as { academicActions?: boolean } | undefined)?.academicActions !== actions ||
       result.isError ||
       (result.structuredContent as { authentication?: unknown } | undefined)?.authentication !==
         'unconfigured' ||
-      tools.size !== (pack === 'all' ? 87 : pack === 'core' ? 33 : 42)
+      tools.size !== (pack === 'all' ? 87 : pack === 'core' ? 33 : 42) + (actions ? 11 : 0)
     )
       throw new Error();
     return (
@@ -53,7 +61,8 @@ export async function checkInstallation(pack = 'all') {
       client.getServerVersion()?.version +
       ' OK · ' +
       tools.size +
-      ' read-only tools · initialize/list/call · offline, no account or tunnel checked'
+      (actions ? ' tools with supervised actions' : ' read-only tools') +
+      ' · initialize/list/call · offline, no account or tunnel checked'
     );
   } catch {
     throw new BlackboardError(
