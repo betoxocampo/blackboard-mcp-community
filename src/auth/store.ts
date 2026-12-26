@@ -62,7 +62,7 @@ export async function readSecret<T>(): Promise<T | null> {
       hint: 'Run `blackboard-mcp-community auth logout --purge` then sign in again.',
     });
   }
-  const key = await resolveKey();
+  const key = await resolveKey(false);
   const iv = envelope.subarray(0, IV_LEN);
   const tag = envelope.subarray(IV_LEN, IV_LEN + TAG_LEN);
   const ciphertext = envelope.subarray(IV_LEN + TAG_LEN);

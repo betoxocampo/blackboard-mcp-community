@@ -1,14 +1,20 @@
-# 0.7.0-community.1 · validación y notas de versión
+# 0.7.0 · validación y notas de versión
 
-Candidato para revisión. La comparación usa los commits completos de las dos bases públicas con instalación independiente, compilación desde el código y perfiles temporales.
+La versión pública 0.7.0 incluye la selección de cuentas locales, entradas para clientes, una guía de túnel privado, comprobación sin credenciales, instalación bloqueada y distribución ZIP. Conserva los tres catálogos del candidato. Los resultados de rendimiento y cobertura de más abajo corresponden al candidato `2609de5`. La comparación usa los commits completos de las dos bases públicas con instalación independiente, compilación desde el código y perfiles temporales.
 
 | Versión | Revisión | Lectura | Acciones | Standard | Unión |
 |---|---|---:|---:|---:|---:|
 | [Original 0.6.0](https://github.com/felipedias-ie/blackboard-mcp/commit/684f2094ce1fd14f32e4a18fec5925553bf49531) | 684f209 | Sin perfiles separados | — | 39 | 39 |
 | [Community 0.6.0-community.1](https://github.com/betoxocampo/blackboard-mcp-community/commit/b077bc6089575554b8e42cf7da0af915830d2203) | b077bc6 | 33 | 44 | 42 | 54 |
-| Community 0.7.0-community.1 | codex/student-resilience | 87 | 98 | 96 | 108 |
+| Community 0.7.0 | v0.7.0 | 87 | 98 | 96 | 108 |
 
 Se midió el registro por stdio, con `initialize`, todas las páginas de `tools/list` y una llamada sin sesión. No se suman las apariciones en perfiles distintos. Los 54 informes nuevos tienen una pregunta, una transformación de datos, una entrada válida y una prueba de ausencia de permiso. El recuento mide operaciones invocables. La disponibilidad de la cuenta es otra medición. No se añadieron rutas de Blackboard para inflar el catálogo.
+
+## Verificación de la distribución 0.7.0
+
+En Debian 13 con Node 26 se ejecutaron **288 pruebas** sin fallos ni omisiones, también con cobertura. Sobre el JavaScript compilado se midieron 68,85 % de líneas, 77,00 % de ramas y 80,46 % de funciones. Pasaron compilación, tipos, Oxlint, auditoría de paquetes, catálogo y prueba del paquete. El ZIP se instaló en carpetas nuevas mediante pnpm y mediante npm con la caché de dependencias preparada. Se verificaron los perfiles generados con 87 y 98 herramientas y el catálogo reducido de 33. En un entorno sin red se probó la creación del perfil de túnel con el cliente completo oficial 0.0.23 y un identificador ficticio. Este ensayo no valida la conexión de una cuenta de ChatGPT.
+
+Para reconstruir el archivo después de compilar una copia limpia del tag, ejecuta `python3 scripts/release.py out`. El generador incluye solo los archivos de distribución y las salidas de fuentes registradas. La CI extrae el ZIP en una carpeta temporal, verifica la suma SHA-256 y ejecuta el instalador y la prueba de catálogo reducido.
 
 ## Cambios revisados
 

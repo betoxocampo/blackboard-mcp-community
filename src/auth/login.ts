@@ -1,3 +1,4 @@
+import { Writable } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { execFile } from 'node:child_process';
 import { platform } from 'node:os';
@@ -98,9 +99,15 @@ function ask(question: string): Promise<string> {
 /** Reads a multi-line paste, terminated by a blank line or EOF. */
 function askMultiline(prompt: string): Promise<string> {
   process.stderr.write(prompt);
-  const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+  // Disable echo and history for the local manual fallback, including SSH terminals.
+  const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
+  const rl = createInterface({ input: process.stdin, output: sink, terminal: !!process.stdin.isTTY, historySize:0 });
   const lines: string[] = [];
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    rl.once('SIGINT', () => {
+      reject(new BlackboardError('CANCELLED', 'Login cancelled.'));
+      rl.close();
+    });
     rl.on('line', (line) => {
       // A pasted cURL is one very long logical line, but shells wrap it with
       // trailing backslashes; keep reading until a genuinely empty line.
@@ -380,7 +387,7 @@ export async function login(
         `  3. Click any request to ${baseUrl ? new URL(baseUrl).hostname : 'your Blackboard host'}`,
         '  4. Right-click it > Copy > Copy as cURL',
         '',
-        'Paste it below, then press Enter twice.',
+        'Paste only in this local terminal. Input is hidden. Press Enter twice.',
         '',
         "(Blackboard's session cookie is HttpOnly, so copying from the console",
         ' with document.cookie will not work. It has to come from a request.)',
@@ -391,6 +398,10 @@ export async function login(
     pasted = await askMultiline('> ');
   }
 
+  const pastedOrigin = parseBaseUrl(pasted);
+  if (pastedOrigin && baseUrl && pastedOrigin !== baseUrl) {
+    throw new BlackboardError('BAD_INPUT','The pasted origin differs from the selected Blackboard site. No request sent.');
+  }
   const cookieHeader = parseCookieInput(pasted);
   const userAgent = parseUserAgent(pasted) ?? DEFAULT_USER_AGENT;
   baseUrl ??= parseBaseUrl(pasted);
@@ -401,6 +412,7 @@ export async function login(
     });
   }
 
+  baseUrl = normaliseBaseUrl(baseUrl);
   const session = await Session.fromCookieHeader(baseUrl, cookieHeader, { userAgent });
 
   // Validate against the live instance before persisting: storing a session

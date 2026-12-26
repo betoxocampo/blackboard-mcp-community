@@ -20,7 +20,7 @@ async function sample() {
 }
 
 /** This socket lives in the service's owner-only RuntimeDirectory. */
-export async function startLocalProbe(path: string): Promise<() => Promise<void>> {
+export async function startLocalProbe(path: string, readiness: () => { version:string; academicActions:boolean; connected:boolean }): Promise<() => Promise<void>> {
   try {
     if (!(await lstat(path)).isSocket()) throw new Error('Local probe path is not a socket');
     await unlink(path);
@@ -29,6 +29,13 @@ export async function startLocalProbe(path: string): Promise<() => Promise<void>
   }
 
   const server = createServer({ requestTimeout: 5_000 }, (request, response) => {
+    // Does not authenticate, call Blackboard, or enumerate the owner's courses.
+    if (request.method === 'GET' && request.url === '/ready') {
+      const state = readiness();
+      response.writeHead(state.connected ? 200 : 503, { 'Content-Type':'application/json', 'Cache-Control':'no-store' });
+      response.end(JSON.stringify(state));
+      return;
+    }
     if (request.method !== 'GET' || request.url !== '/sample') {
       response.writeHead(404).end();
       return;

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { configureStudent, validAccount, validPack } from './lib/account.js';
+import { BlackboardError } from './lib/errors.js';
 import { startStdio, SERVER_VERSION } from './server.js';
 import { login } from './auth/login.js';
 import { discoverProfiles, discoverInstances } from './auth/browsers.js';
@@ -28,8 +30,10 @@ function parseArgs(argv: string[]): Flags {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg.startsWith('--')) {
-      const [rawKey, inline] = arg.slice(2).split('=');
+      const [rawKey, ...segments] = arg.slice(2).split('=');
+      const inline = segments.length ? segments.join('=') : undefined;
       const key = (rawKey ?? '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+      if (Object.hasOwn(flags,key) || key in Object.prototype) throw new BlackboardError('BAD_INPUT','Duplicate or reserved flag.');
       if (inline !== undefined) {
         flags[key] = inline;
       } else {
@@ -59,20 +63,21 @@ USAGE
   blackboard-mcp-community auth logout [--purge]  Forget the session (--purge also drops the key)
   blackboard-mcp-community har import <file.har>  Learn this tenant's endpoints from a recording
   blackboard-mcp-community doctor                 Diagnose configuration and connectivity
-  blackboard-mcp-community install [client]       Register with an MCP client
+  blackboard-mcp-community install [client]       Show client configuration
+  blackboard-mcp-community check                  Test MCP locally without a login
   blackboard-mcp-community courses                List your courses (quick check)
   blackboard-mcp-community endpoints [filter]     Show the endpoint map
 
 AUTH LOGIN
   By default this reads the session straight out of your signed-in browser -
   no URLs, no cookies, no DevTools. It also captures your institution's
-  identity-provider cookies, which lets the session renew itself silently
-  instead of expiring every few hours.
+  identity-provider cookies. Renewal depends on your institution and may
+  require interactive sign-in.
 
   --url <origin>       Pin a specific instance (otherwise auto-detected)
   --profile <name>     Use a specific browser profile, e.g. --profile "Profile 3"
   --paste              Skip the browser and paste a cURL/Cookie header instead
-  --cookie <text>      Supply that paste non-interactively ($BLACKBOARD_COOKIE)
+  Keep session material out of shell arguments and chat.
   --no-browser         Do not try to open a browser during the paste flow
 
 HAR IMPORT
@@ -83,12 +88,16 @@ HAR IMPORT
 INSTALL
   blackboard-mcp-community install               Show snippets for every known client
   blackboard-mcp-community install cursor --write   Merge into Cursor's config
-  --write              Actually edit the client's config file
+  blackboard-mcp-community install chatgpt --account campus   Private tunnel recipe
+  blackboard-mcp-community install generic --account campus   Generic stdio entry
+  --write              Edit the selected JSON client file
   --allow-writes       Enable academic actions in the entry
 
   Clients: ${Object.keys(CLIENTS).join(', ')}
 
 GLOBAL
+  --account campus     Separate local state for one account. Reuse the name on every command.
+  --pack <name>        all (default), core, campus, planning, materials, marks, work, community
   --log-level <level>  silent | error | warn | info | debug
   --version, --help
 
@@ -119,6 +128,20 @@ async function main(): Promise<number> {
   }
 
   const [command, sub, ...rest] = flags._;
+  if (flags.account !== undefined) validAccount(flags.account);
+  if (flags.pack !== undefined) validPack(flags.pack);
+  if (flags.stateRoot !== undefined && (flags.student !== true || typeof flags.stateRoot !== 'string')) {
+    throw new BlackboardError('BAD_INPUT','A generated student entry requires an absolute state root.');
+  }
+  if (command !== 'install' && (flags.account !== undefined || flags.student !== undefined)) {
+    configureStudent({
+      account: flags.account as string|undefined,
+      root: flags.stateRoot as string|undefined,
+      pack: flags.pack as string|undefined,
+      actions: flags.allowWrites === true,
+    });
+  } else if (flags.pack !== undefined) process.env.BLACKBOARD_MCP_PACK=validPack(flags.pack);
+
 
   switch (command) {
     case undefined:
@@ -136,6 +159,11 @@ async function main(): Promise<number> {
       }
       return harImportCommand(rest[0], flags);
 
+    case 'check': {
+      const { checkInstallation } = await import('./lib/check.js');
+      out(await checkInstallation(flags.pack as string|undefined));
+      return 0;
+    }
     case 'doctor':
       return doctorCommand();
 
@@ -455,15 +483,17 @@ function endpointsCommand(filter: string | undefined): number {
 }
 
 function installCommand(clientArg: string | undefined, flags: Flags): number {
+  if(flags.write && !clientArg) throw new BlackboardError('BAD_INPUT','Specify one JSON client with --write.');
   const opts = {
+    account: flags.account as string|undefined, pack: flags.pack as string|undefined,
     write: flags.write === true,
     allowWrites: flags.allowWrites === true,
   };
 
-  const ids = clientArg ? [clientArg as ClientId] : (Object.keys(CLIENTS) as ClientId[]);
+  const ids = clientArg ? [clientArg as ClientId] : (Object.keys(CLIENTS) as ClientId[]).filter(id=>id!=='chatgpt');
 
   for (const id of ids) {
-    if (!CLIENTS[id]) {
+    if (!Object.hasOwn(CLIENTS,id)) {
       out(`Unknown client "${id}". Known: ${Object.keys(CLIENTS).join(', ')}`);
       return 2;
     }
@@ -494,7 +524,8 @@ main()
   })
   .catch((err) => {
     out('');
-    out(toBlackboardError(err).describe());
+    const error=toBlackboardError(err);
+    out(error.code==='INTERNAL'?'Unexpected local error. Check permissions and installation.':error.describe());
     out('');
     process.exit(1);
   });

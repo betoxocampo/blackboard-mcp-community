@@ -4,12 +4,14 @@ import { randomBytes } from 'node:crypto';
 import { rmSync, readFileSync, writeFileSync, existsSync, lstatSync } from 'node:fs';
 import { platform } from 'node:os';
 import { keyfilePath, stateDir, ensureDir } from './paths.js';
+import { notAuthenticated } from './errors.js';
+import { keychainAccount } from './account.js';
 import { log } from './logger.js';
 
 const run = promisify(execFile);
 
 const SERVICE = 'blackboard-mcp-community';
-const ACCOUNT = 'session-encryption-key';
+
 
 /**
  * Resolves the 32-byte key used to encrypt the session at rest.
@@ -22,11 +24,12 @@ const ACCOUNT = 'session-encryption-key';
  * better than a plaintext session file, and it keeps the package dependency-free
  * (no native `keytar` build step, which is a common install blocker).
  */
-export async function resolveKey(): Promise<Buffer> {
+export async function resolveKey(create = true): Promise<Buffer> {
   const fromOs = await readFromOsKeychain();
   if (fromOs) return fromOs;
-
   if (existsSync(keyfilePath())) return readOrCreateKeyfile();
+  // Do not replace a temporarily inaccessible key during a read.
+  if (!create) throw notAuthenticated();
   const generated = randomBytes(32);
   if (await writeToOsKeychain(generated)) return generated;
 
@@ -37,7 +40,7 @@ async function readFromOsKeychain(): Promise<Buffer | null> {
   try {
     if (platform() === 'darwin') {
       const { stdout } = await run('security', [
-        'find-generic-password', '-s', SERVICE, '-a', ACCOUNT, '-w',
+        'find-generic-password', '-s', SERVICE, '-a', keychainAccount(), '-w',
       ]);
       const hex = stdout.trim();
       if (hex.length === 64) return Buffer.from(hex, 'hex');
@@ -45,7 +48,7 @@ async function readFromOsKeychain(): Promise<Buffer | null> {
     }
     if (platform() === 'linux') {
       const { stdout } = await run('secret-tool', [
-        'lookup', 'service', SERVICE, 'account', ACCOUNT,
+        'lookup', 'service', SERVICE, 'account', keychainAccount(),
       ], { timeout: 5000 });
       const hex = stdout.trim();
       if (hex.length === 64) return Buffer.from(hex, 'hex');
@@ -62,7 +65,7 @@ async function writeToOsKeychain(key: Buffer): Promise<boolean> {
   try {
     if (platform() === 'darwin') {
       await run('security', [
-        'add-generic-password', '-s', SERVICE, '-a', ACCOUNT, '-w', hex, '-U',
+        'add-generic-password', '-s', SERVICE, '-a', keychainAccount(), '-w', hex, '-U',
       ]);
       log.debug('Stored session key in macOS keychain');
       return true;
@@ -70,7 +73,7 @@ async function writeToOsKeychain(key: Buffer): Promise<boolean> {
     if (platform() === 'linux') {
       const pending = run('secret-tool', [
         'store', '--label=Blackboard MCP session key',
-        'service', SERVICE, 'account', ACCOUNT,
+        'service', SERVICE, 'account', keychainAccount(),
       ], { timeout: 5000 });
       pending.child.stdin?.on('error', () => {}).end(hex);
       await pending;
@@ -106,9 +109,9 @@ export async function deleteKey(): Promise<void> {
   rmSync(keyfilePath(), { force: true });
   try {
     if (platform() === 'darwin') {
-      await run('security', ['delete-generic-password', '-s', SERVICE, '-a', ACCOUNT]);
+      await run('security', ['delete-generic-password', '-s', SERVICE, '-a', keychainAccount()]);
     } else if (platform() === 'linux') {
-      await run('secret-tool', ['clear', 'service', SERVICE, 'account', ACCOUNT]);
+      await run('secret-tool', ['clear', 'service', SERVICE, 'account', keychainAccount()]);
     }
   } catch {
     // Nothing stored; not an error.

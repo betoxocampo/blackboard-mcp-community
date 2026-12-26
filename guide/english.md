@@ -2,12 +2,27 @@
 
 This MIT-licensed fork of [felipedias-ie/blackboard-mcp](https://github.com/felipedias-ie/blackboard-mcp) reads visible Learn Ultra data using an authorized student browser session. It uses the internal Ultra routes modeled in the project. Institutions can restrict or change them. The public REST API requires a separate integration.
 
-## Install and update
+## Download the student edition
+
+Download the [compiled ZIP](https://github.com/betoxocampo/blackboard-mcp-community/releases/tag/v0.7.0), verify its SHA-256 checksum and extract it to a private permanent folder. Install Node.js 26 with npm. Open a terminal in the folder and run `node setup.mjs`. It installs locked dependencies with lifecycle scripts disabled and checks the local MCP protocol without signing in. Run `node dist/cli.js check` to repeat this check.
+
+Sign in through your own browser. Replace the example domain with your institution’s HTTPS origin. Use the same local account name on every command. Choose one client.
+
+```sh
+node dist/cli.js auth login --account campus --url https://your-campus.example.edu
+node dist/cli.js auth status --account campus
+node dist/cli.js install generic --account campus
+node dist/cli.js install chatgpt --account campus
+```
+
+Use the [private tunnel instructions](chatgpt.md) for ChatGPT. For other clients replace `generic` with `codex`, `cursor`, `vscode`, `zed`, `windsurf`, `claude-code` or `claude-desktop`. Each generated entry pins the student profile and defaults to read-only. Explicitly use `--allow-writes` to generate a supervised entry. Never share a logged-in process or a tunnel with classmates. Share the download link. To sign out, run `node dist/cli.js auth logout --account campus`.
+
+## Install from source and update
 
 Use Node 26 and pnpm 10.34.9. Keep the previous checkout, client entry and private state until the new version passes the offline checks.
 
 ```sh
-git clone --branch codex/student-resilience https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
+git clone --branch v0.7.0 https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
 cd student-candidate
 git rev-parse HEAD
 pnpm install --frozen-lockfile --ignore-scripts

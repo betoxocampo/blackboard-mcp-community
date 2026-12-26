@@ -13,7 +13,11 @@ export function requireCondition(value: unknown, message: string): asserts value
 
 // Separate the short-lived document/draft cache from the minimal action history.
 export function store<T>(fn: (db: DatabaseSync) => T): T {
-  const db = new DatabaseSync(join(ensureDir(stateDir()), 'academic.sqlite'));
+  // Reuse a compatible history during upgrades. Never take paths from tool arguments.
+  const file = process.env.BLACKBOARD_MCP_HISTORY_FILE ?? 'academic.sqlite';
+  requireCondition(/^[a-zA-Z0-9_-]{1,48}\.sqlite$/.test(file) && file.toLowerCase() !== 'renewal.sqlite',
+    'Invalid local history filename.');
+  const db = new DatabaseSync(join(ensureDir(stateDir()), file));
   try {
     db.exec(`
       PRAGMA busy_timeout=3000;

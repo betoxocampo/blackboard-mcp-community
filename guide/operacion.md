@@ -1,11 +1,19 @@
 # Instalación, actualización y recuperación
 
-## Instalar en paralelo
+## Versión pública descargable
+
+Sigue el [inicio rápido](../README.md) para la versión compilada y [la guía de ChatGPT](chatgpt.md) si usas el túnel. En Debian sin escritorio inicia sesión en un equipo de confianza. Si tu institución permite importar la sesión manualmente, usa en una terminal privada del servidor `node dist/cli.js auth login --account campus --paste --no-browser --url https://your-campus.example.edu` con el origen real. La entrada manual está oculta. Nunca pongas datos de sesión en argumentos, archivos de texto o conversaciones. Esta ruta normalmente exige una nueva importación al expirar.
+
+Cada entrada generada apunta a la ruta absoluta del ejecutable, la compilación y la raíz de estado. Cuando uses `--account` conserva ese nombre al consultar el estado o cerrar sesión. Los nombres locales empiezan con una letra minúscula y aceptan letras minúsculas, cifras, guion o guion bajo, hasta 32 caracteres. Para impedir que otra cuenta se herede del entorno, las cuentas con nombre toman el origen del login o de su propia configuración. Las cuentas con nombre separan claves, sesiones, descargas y bases locales. Si actualizas desde una instalación existente sin nombre, sigue sin usar `--account` para conservar su estado.
+
+Puedes probar `node dist/cli.js install generic --account campus --pack planning` para reducir el catálogo. Con `--write` puedes guardar una entrada de un solo cliente JSON. Revisa primero la vista previa. La configuración de Codex se muestra en TOML. No publiques archivos de configuración del proyecto. Para una nueva versión genera otra entrada después de instalar en paralelo. En un túnel con perfil existente actualiza únicamente el comando MCP de ese perfil conservando las credenciales, verifica con `doctor` y evita instancias simultáneas del mismo túnel.
+
+## Instalar en paralelo desde fuentes
 
 Mantén el cliente actual y su configuración hasta terminar la comprobación. Usa un directorio nuevo, Node.js 26 y pnpm 10.34.9. El árbol incluye el lockfile. No hace falta instalar el servidor globalmente.
 
 ```sh
-git clone --branch codex/student-resilience https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
+git clone --branch v0.7.0 https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
 cd student-candidate
 git rev-parse HEAD
 npm install --global --ignore-scripts pnpm@10.34.9
@@ -16,7 +24,7 @@ npm run test:package
 node dist/cli.js install codex
 ```
 
-Verifica el SHA revisado antes de iniciar el candidato. El comando de instalación imprime la entrada `blackboard_community` con el ejecutable y la ruta absoluta de esta compilación. Para probar sin reemplazar una entrada existente utiliza un cliente desechable separado. Conserva las rutas que genere tu máquina. No compartas su salida.
+Verifica el SHA revisado antes de iniciar la nueva versión. El comando de instalación imprime la entrada `blackboard_community` con el ejecutable y la ruta absoluta de esta compilación. Para probar sin reemplazar una entrada existente utiliza un cliente desechable separado. Conserva las rutas que genere tu máquina. No compartas su salida.
 
 ## Configurar la cuenta
 
@@ -28,6 +36,8 @@ Verifica el SHA revisado antes de iniciar el candidato. El comando de instalaci�
 - La sesión cifrada se guarda con clave del llavero o un archivo local de modo 0600. Esa alternativa depende de la protección de la cuenta local. Las descargas y la base SQLite de acciones contienen información privada y no tienen cifrado independiente. Protege el volumen y excluye el estado de sincronizaciones, Git y copias compartidas.
 - Documentos preparados de hasta 24 MiB, diez a la vez, con caducidad de una hora. Una vista previa dura como máximo 15 minutos. La limpieza de datos vencidos se hace al volver a acceder a la base. El historial confirmado se conserva 90 días. Las operaciones inciertas conservan referencias mínimas bloqueantes. Los seguimientos y las descargas permanecen hasta su gestión local.
 - Con `BLACKBOARD_MCP_MAX_DOWNLOAD_BYTES` puedes bajar el límite de descarga de 100 MiB. El servidor valida el tamaño declarado y el flujo. Solo autoriza hosts de archivos específicos en `extraHosts` si la institución los confirma. Las redirecciones a otros orígenes no reciben credenciales de Blackboard.
+
+En servicios de un solo usuario que ya mantienen un historial compatible en otra base SQLite, `BLACKBOARD_MCP_HISTORY_FILE` permite conservar su nombre local. Se admiten solo nombres simples terminados en `.sqlite` dentro del directorio de estado. Comprueba la compatibilidad y crea un respaldo consistente antes de actualizar. Mantén el historial más reciente al revertir. Si se habilita el socket de supervisión opcional en una carpeta privada, `GET /ready` informa la versión, el transporte local y la activación de acciones sin llamar a Blackboard. La ruta `/sample` sí efectúa lecturas y requiere autorización.
 
 ## Diagnóstico y recuperación
 

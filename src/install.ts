@@ -1,7 +1,10 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { stateDir } from './lib/paths.js';
+import { validAccount, validPack } from './lib/account.js';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, lstatSync, renameSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { BlackboardError } from './lib/errors.js';
 
 /**
@@ -13,6 +16,8 @@ import { BlackboardError } from './lib/errors.js';
  */
 
 export type ClientId =
+  | 'chatgpt'
+  | 'generic'
   | 'claude-code'
   | 'claude-desktop'
   | 'cursor'
@@ -46,6 +51,14 @@ function appSupport(...parts: string[]): string {
 }
 
 export const CLIENTS: Record<ClientId, ClientSpec> = {
+  chatgpt: {
+    id: 'chatgpt',
+    label: 'ChatGPT via Secure MCP Tunnel (Bash)',
+    configPath: null,
+    key: 'mcpServers',
+    format: 'json',
+  },
+  generic: { id: 'generic', label: 'MCP stdio', configPath: null, key: 'mcpServers', format: 'json' },
   'claude-code': {
     id: 'claude-code',
     label: 'Claude Code',
@@ -104,14 +117,63 @@ export interface ServerEntry {
   env?: Record<string, string>;
 }
 
-// Always register the built checkout, even when invoked outside the repository.
-export function serverEntry(opts: { allowWrites?: boolean } = {}): ServerEntry {
+export interface EntryOptions {
+  allowWrites?: boolean;
+  account?: string;
+  pack?: string;
+}
+function entryName(opts: EntryOptions) {
+  return opts.account === undefined
+    ? 'blackboard_community'
+    : 'blackboard_community_' + validAccount(opts.account);
+}
+
+// Pin the local build and state root. Clients do not necessarily inherit the
+// shell's HOME, working directory, Node version or optional permissions.
+export function serverEntry(opts: EntryOptions = {}): ServerEntry {
+  const args = [
+    fileURLToPath(new URL('./cli.js', import.meta.url)),
+    'serve',
+    '--student',
+    '--state-root',
+    resolve(stateDir()),
+    '--pack',
+    validPack(opts.pack ?? 'all'),
+  ];
+  if (opts.account !== undefined) args.push('--account', validAccount(opts.account));
+  if (opts.allowWrites) args.push('--allow-writes');
   return {
     command: process.execPath,
-    args: [fileURLToPath(new URL('./cli.js', import.meta.url))],
-    env: opts.allowWrites ? { BLACKBOARD_MCP_ACADEMIC_ACTIONS: '1', BLACKBOARD_MCP_PROFILE: 'academic' }
-      : { BLACKBOARD_MCP_PROFILE: 'academic' },
+    args,
+    env: {
+      BLACKBOARD_MCP_PROFILE: 'academic',
+      BLACKBOARD_MCP_ACADEMIC_ACTIONS: opts.allowWrites ? '1' : '0',
+    },
   };
+}
+
+export function tunnelCommand(entry: ServerEntry) {
+  const parts = [entry.command, ...entry.args];
+  // The tunnel client splits a command string. Do not interpolate shell
+  // syntax or guess how quotes will be parsed by a different release.
+  if (parts.some((part) => !/^[-a-zA-Z0-9._/:+@]+$/.test(part)))
+    throw new BlackboardError(
+      'BAD_INPUT',
+      'For the Bash tunnel recipe, use absolute POSIX paths without spaces or shell punctuation. Generic stdio supports paths with spaces.',
+    );
+  return parts.join(' ');
+}
+
+export function tunnelRecipe(entry: ServerEntry, profile: string) {
+  return [
+    'tunnel-client init --sample sample_mcp_stdio_local --profile ' +
+      profile +
+      ' --tunnel-id "${TUNNEL_ID:?Set TUNNEL_ID}" --mcp-command "' +
+      tunnelCommand(entry) +
+      '"',
+    'tunnel-client doctor --profile ' + profile + ' --explain',
+    'tunnel-client run --profile ' + profile,
+  ].join('\n');
 }
 
 /**
@@ -132,15 +194,15 @@ function shapeFor(client: ClientSpec, entry: ServerEntry): Record<string, unknow
 }
 
 /** Renders the TOML block Codex expects. */
-export function tomlBlock(entry: ServerEntry): string {
+export function tomlBlock(entry: ServerEntry, name = 'blackboard_community'): string {
   const lines = [
-    '[mcp_servers.blackboard_community]',
+    '[mcp_servers.' + name + ']',
     `command = ${JSON.stringify(entry.command)}`,
     `args = [${entry.args.map((a) => JSON.stringify(a)).join(', ')}]`,
   ];
   if (entry.env) {
     lines.push('');
-    lines.push('[mcp_servers.blackboard_community.env]');
+    lines.push('[mcp_servers.' + name + '.env]');
     for (const [k, v] of Object.entries(entry.env)) {
       lines.push(`${k} = ${JSON.stringify(v)}`);
     }
@@ -164,31 +226,42 @@ export interface InstallResult {
  * entry would be indefensible. TOML is printed for the user to paste, since
  * merging TOML correctly needs a real parser.
  */
-export function install(
-  clientId: ClientId,
-  opts: { write?: boolean; allowWrites?: boolean } = {},
-): InstallResult {
+export function install(clientId: ClientId, opts: EntryOptions & { write?: boolean } = {}): InstallResult {
   const client = CLIENTS[clientId];
-  if (!client) {
+  if (!Object.hasOwn(CLIENTS, clientId) || !client) {
     throw new BlackboardError('BAD_INPUT', `Unknown client "${clientId}".`, {
       hint: `Known clients: ${Object.keys(CLIENTS).join(', ')}`,
     });
   }
 
   const entry = serverEntry(opts);
+  const name = entryName(opts);
+  if (clientId === 'chatgpt' || clientId === 'generic') {
+    if (opts.write) throw new BlackboardError('BAD_INPUT', 'This client uses a preview only.');
+    return {
+      client,
+      written: false,
+      path: null,
+      snippet: clientId === 'chatgpt' ? tunnelRecipe(entry, name) : JSON.stringify(entry, null, 2),
+      note:
+        clientId === 'chatgpt'
+          ? 'Private use only. Follow guide/chatgpt.md for workspace access and runtime credentials. Never share this tunnel.'
+          : 'Use this as a stdio server definition.',
+    };
+  }
 
   if (client.format === 'toml') {
     return {
       client,
       written: false,
       path: client.configPath,
-      snippet: tomlBlock(entry),
+      snippet: tomlBlock(entry, name),
       note: `Append this to ${client.configPath}. TOML is not merged automatically to avoid corrupting the file.`,
     };
   }
 
   const payload = shapeFor(client, entry);
-  const snippet = JSON.stringify({ [client.key]: { blackboard_community: payload } }, null, 2);
+  const snippet = JSON.stringify({ [client.key]: { [name]: payload } }, null, 2);
 
   if (!opts.write || !client.configPath) {
     return {
@@ -205,6 +278,8 @@ export function install(
   // Merge into whatever is already there.
   let existing: Record<string, unknown> = {};
   if (existsSync(client.configPath)) {
+    if (!lstatSync(client.configPath).isFile())
+      throw new BlackboardError('BAD_INPUT', 'Expected a regular client configuration file.');
     try {
       existing = JSON.parse(readFileSync(client.configPath, 'utf8')) as Record<string, unknown>;
     } catch (cause) {
@@ -215,19 +290,28 @@ export function install(
     }
   }
 
+  const isObject = (v: unknown) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!isObject(existing) || (Object.hasOwn(existing, client.key) && !isObject(existing[client.key])))
+    throw new BlackboardError('BAD_INPUT', 'Unexpected client configuration. Original preserved.');
   const bucket = (existing[client.key] as Record<string, unknown> | undefined) ?? {};
-  const already = bucket.blackboard_community !== undefined;
-  bucket.blackboard_community = payload;
+  const already = Object.hasOwn(bucket, name);
+  bucket[name] = payload;
   existing[client.key] = bucket;
 
-  mkdirSync(dirname(client.configPath), { recursive: true });
-  writeFileSync(client.configPath, `${JSON.stringify(existing, null, 2)}\n`);
+  mkdirSync(dirname(client.configPath), { recursive: true, mode: 0o700 });
+  const tmp = client.configPath + '.' + randomUUID() + '.tmp';
+  writeFileSync(tmp, JSON.stringify(existing, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  try {
+    renameSync(tmp, client.configPath);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 
   return {
     client,
     written: true,
     path: client.configPath,
     snippet,
-    note: `${already ? 'Updated' : 'Added'} the "blackboard_community" server in ${client.configPath}. Restart ${client.label} to pick it up.`,
+    note: `${already ? 'Updated' : 'Added'} the "${name}" server in ${client.configPath}. Restart ${client.label} to pick it up.`,
   };
 }

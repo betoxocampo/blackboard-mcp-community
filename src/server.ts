@@ -7,7 +7,7 @@ import { registerHealthTools } from './tools/health.js';
 import { getClient } from './tools/helpers.js';
 import { registerPrompts } from './prompts/index.js';
 import { registerResources } from './resources/index.js';
-import { isAcademicProfile, loadConfigOrNull } from './config.js';
+import { academicActionsEnabled, isAcademicProfile, loadConfigOrNull } from './config.js';
 import { log } from './lib/logger.js';
 import { startLocalProbe } from './lib/local-probe.js';
 
@@ -142,8 +142,10 @@ export async function startStdio(): Promise<void> {
   }
   const transport = restricted ? new AcademicStdioTransport() : new StdioServerTransport();
   const probePath = restricted ? process.env.BLACKBOARD_MCP_LOCAL_PROBE : undefined;
-  const stopProbe = probePath ? await startLocalProbe(probePath) : undefined;
   await server.connect(transport);
+  const stopProbe = probePath ? await startLocalProbe(probePath, () => ({
+    version:SERVER_VERSION, academicActions:academicActionsEnabled(), connected:server.isConnected(),
+  })) : undefined;
 
   // Keep the Blackboard session alive in the background so a long-running
   // client session never hits an expiry mid-conversation.
