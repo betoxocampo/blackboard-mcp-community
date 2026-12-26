@@ -1,0 +1,33 @@
+# Alcance académico y fuentes
+
+Las páginas de Anthology describen funciones visibles de la interfaz. Las rutas internas se basan en el cliente existente y en `src/client/endpoints.ts`. El hecho de que exista una función en la interfaz no garantiza su acceso programático. El propietario del curso, el rol, la institución y la fecha condicionan lo que se puede observar. [La integración pública con OAuth](https://docs.anthology.com/assets/files/devcon2022-bp4bLTIadvantageandRESTapp4learn.pdf#page=31) sigue otro flujo.
+
+## Preguntas, permisos y evidencia
+
+La [matriz ejecutable](matrix.md) amplía esta tabla con cada consulta nueva, su ejemplo y su fuente. Los identificadores de los ejemplos son sintéticos. Los objetos del servidor devuelven referencias utilizables solo en la sesión correspondiente.
+
+| Pregunta | Fuente de Blackboard | Herramienta | Permiso o condición | Evidencia y límite |
+|---|---|---|---|---|
+| ¿En qué cursos estaba inscrito? | Membresías y periodos | bb_list_courses, bb_term_history | Cuenta propia, incluidos ocultos a petición | ID, periodo, disponibilidad declarada. No infiere bajas |
+| ¿Quién imparte estas materias? | Membresías con rol | bb_list_roster, bb_teaching_directory | Profesor visible en el directorio | Rol docente, sin directorio de alumnos en académico |
+| ¿A qué equipo pertenezco? | [Grupos](https://help.anthology.com/blackboard/student/en/interact-with-others/groups.html) | bb_list_groups, bb_team_commitments | Grupo y afiliación visibles | Afiliación propia confirmada. Una plaza no garantiza acceso |
+| ¿Dónde se encuentra la guía? | [Contenido y módulos](https://help.anthology.com/blackboard/student/en/course-content-and-materials/access-course-content.html) | bb_browse_course, bb_learning_path, bb_syllabus_locator | Carpetas y documentos visibles | Ruta, título y tipo. Los enlaces cíclicos no se recorren indefinidamente |
+| ¿Qué he completado? | [Seguimiento](https://help.anthology.com/blackboard/student/en/course-content-and-materials/progress-tracking.html) | bb_module_progress | El curso devuelve estados | Estado literal por elemento. Ser revisable no equivale a estar terminado |
+| ¿Qué puedo descargar? | Archivo, adjuntos y vínculos internos | bb_list_files, bb_read_file, bb_attachment_manifest | Descarga permitida y tamaño válido | Nombre, MIME y tamaño si se informan. Los enlaces externos requieren revisión |
+| ¿Qué vence y qué horario se superpone? | [Calendario](https://help.anthology.com/blackboard/student/en/getting-started/calendar.html) y tareas | bb_todo, bb_local_agenda, bb_date_discrepancies | Ventana válida y zona IANA | Instantes UTC y vista local. Una fecha distinta requiere comprobación |
+| ¿Qué cambió y qué se anunció? | [Actividad](https://help.anthology.com/blackboard/student/en/getting-started/navigate-outside-a-course/activity-page.html), avisos y miembros | bb_daily_summary, bb_notice_revisions | Fuentes habilitadas | Marca temporal y página observada. El flujo puede estar filtrado o incompleto |
+| ¿Tengo respuestas pendientes? | [Mensajes](https://help.anthology.com/blackboard/student/en/interact-with-others/messages.html) | bb_inbox_age, bb_get_full_message, bb_followups | Hilo ya leído para texto completo. Seguimientos locales opcionales | Contador y fecha del hilo. No presupone remitente ni marca lectura |
+| ¿Dónde participé? | [Foros](https://help.anthology.com/blackboard/student/en/interact-with-others/discussions.html) | bb_forum_participation, bb_thread_activity | Publicaciones visibles, identidad no anónima | Referencias a temas y respuestas directas. Sin atribuir anónimos |
+| ¿Puedo retroceder o adjuntar un archivo? | [Reglas de presentación](https://help.anthology.com/blackboard/instructor/en/assessments/assessment-settings/presentation-options.html) | bb_check_assessment, bb_assessment_comparison | Metadatos antes de comenzar | Valores comunicados por el curso. Los ausentes quedan desconocidos |
+| ¿Existe un comprobante? | [Intentos y comentarios](https://help.anthology.com/blackboard/student/en/grades/submissions-and-feedback.html) | bb_submission_status, bb_submission_ledger, bb_receipt_lookup | Intentos de la cuenta | Comprobante exacto o estado observable. Los borradores se separan |
+| ¿Qué nota cuenta y qué rúbrica se usó? | [Libro de calificaciones](https://help.anthology.com/blackboard/student/en/grades/course-grades.html) | bb_get_grade_detail, bb_rubric_index, bb_published_total | Columna y valores publicados | La asociación de una rúbrica puede ser la única evidencia. Se muestran criterios solo si vienen incluidos |
+| ¿Me marcaron falta? | Asistencia | bb_attendance, bb_attendance_trend | Registros del estudiante | Recuentos por estado. No calcula sanciones |
+| ¿Se pudo consultar cada sección? | Identidad, TTL y lecturas de prueba | bb_health_status, bb_course_access | Cuenta configurada y curso accesible | Estado por recurso. Verificar el túnel desde el consumidor |
+| ¿Se envió mi mensaje o tarea? | Historial local y lectura posterior | bb_action_history | Acciones habilitadas y misma cuenta | Comprobante de intento o revisión manual. No duplica envíos |
+
+## Límites intencionados
+
+- Los [diarios](https://help.anthology.com/blackboard/student/en/interact-with-others/journals.html), herramientas LTI, videoconferencias, paquetes SCORM y enlaces a recursos pueden aparecer por título o actividad. No se promete leer entradas privadas, sesiones externas, formatos alternativos, metas, insignias o portafolios. No hay una ruta verificada en este cliente para su contenido completo.
+- No se infieren condiciones de liberación adaptativa, contraseñas, ubicación, resultados ocultos, políticas de asistencia, extensiones ausentes ni ponderaciones. La consulta de excepciones usa la afiliación propia. Las puntuaciones por categoría y objetivos personales son cálculos de estudio.
+- Los informes de intentos consultan hasta ocho columnas y 24 referencias. Los recorridos de contenido se limitan a 600 nodos y diez niveles. El resumen procesa hasta 30 cursos y tres páginas de 100 por fuente y curso. Una respuesta incompleta requiere acotar el alcance. Las consultas de planeación aceptan ventanas de hasta 90 días.
+- El registro por stdio se prueba mediante el SDK con negociación clásica y pruebas independientes del sobre de descubrimiento moderno. Véanse [la especificación de herramientas](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) y [la negociación de versiones](https://ts.sdk.modelcontextprotocol.io/v2/protocol-versions). El soporte del sobre de herramientas no certifica todas las extensiones del protocolo.

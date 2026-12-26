@@ -32,3 +32,6 @@ jobs:
           npm run build
           npm run typecheck
           npm run test:only
+          npm run lint
+          npm run catalog:check
+          npm run test:package

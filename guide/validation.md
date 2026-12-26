@@ -1,0 +1,64 @@
+# 0.7.0-community.1 · validación y notas de versión
+
+Candidato para revisión. La comparación usa los commits completos de las dos bases públicas con instalación independiente, compilación desde el código y perfiles temporales.
+
+| Versión | Revisión | Lectura | Acciones | Standard | Unión |
+|---|---|---:|---:|---:|---:|
+| [Original 0.6.0](https://github.com/felipedias-ie/blackboard-mcp/commit/684f2094ce1fd14f32e4a18fec5925553bf49531) | 684f209 | Sin perfiles separados | — | 39 | 39 |
+| [Community 0.6.0-community.1](https://github.com/betoxocampo/blackboard-mcp-community/commit/b077bc6089575554b8e42cf7da0af915830d2203) | b077bc6 | 33 | 44 | 42 | 54 |
+| Community 0.7.0-community.1 | codex/student-resilience | 87 | 98 | 96 | 108 |
+
+Se midió el registro por stdio, con `initialize`, todas las páginas de `tools/list` y una llamada sin sesión. No se suman las apariciones en perfiles distintos. Los 54 informes nuevos tienen una pregunta, una transformación de datos, una entrada válida y una prueba de ausencia de permiso. El recuento mide operaciones invocables. La disponibilidad de la cuenta es otra medición. No se añadieron rutas de Blackboard para inflar el catálogo.
+
+## Cambios revisados
+
+| Área | Defecto o limitación de partida | Cambio y prueba |
+|---|---|---|
+| Sesión | Dos procesos podían renovar simultáneamente. Eliminar la cookie de trabajo antes de comparar permitía confundir una repetición con rotación | Exclusión SQLite liberada al cerrar el proceso, pausa tras desafío, comprobación del valor anterior y de la identidad antes de persistir. `renewal.test.ts` |
+| Red | Los solicitantes que despertaban juntos podían rebasar el límite. Retry-After solo aceptaba segundos y alteraba la velocidad posterior | Cuatro lecturas simultáneas, nueve inicios por ventana móvil de 1080 ms, pausas por fecha o segundos y cancelación. Sin reintentos de mutaciones. `resilience.test.ts` |
+| Exactitud | Un intento ilegible se contaba como enviado. Los errores de algunas fuentes se presentaban como listas vacías | Estado desconocido explícito, validación de propietario, campos de publicación y origen de errores. `submission.test.ts`, `todo.test.ts`, `daily.test.ts` |
+| Resumen | La última ventana y el flujo retrasaban los lotes. Una ventana fallida perdía las demás. Una segunda página se descartaba | Superposición de lecturas independientes, ventanas parciales, continuidad acotada por desplazamiento y bloqueo del cursor incompleto. `daily.test.ts` |
+| Caché | Repetir el informe volvía a recorrer todos los recursos | Hasta 32 entradas por cliente en memoria, separadas por sesión, cuenta, consulta y parámetros de curso. Se descartan al rotar, mutar o solicitar lectura nueva. Se comparten lecturas en curso sin propagar la cancelación de otro consumidor. `resilience.test.ts` |
+| Acciones | Una respuesta perdida podía dejar una entrega sin referencia recuperable | Se conserva el intento verificado antes de la petición final y se reconcilia por lectura del comprobante. No se vuelve a enviar. `actions.test.ts` |
+| Privacidad | Diagnósticos con identidad y orígenes, redirecciones con parámetros de la solicitud inicial, escritura genérica avanzada | Diagnósticos reducidos, alcance por origen, lecturas genéricas solo GET en standard, revisión de archivos y cuenta. `community.test.ts`, `resilience.test.ts` |
+| Distribución | El lint repetía la comprobación de tipos y las pruebas stdio esperaban 2,5 segundos fijos | Oxlint, espera por respuesta con límite, prueba del paquete extraído y comprobación de catálogo y esquemas en CI |
+| Dependencias | Hono 4.13.23 tenía una alerta baja en un adaptador Lambda | Lock actualizado a 4.13.28. El transporte probado es stdio. Auditoría sin alertas conocidas durante la revisión |
+
+## Medición de once cursos sintéticos
+
+Linux x64, AMD A6-3400M, Node 26.13.1, pnpm 10.34.9. Se usó el mismo generador en las dos revisiones. Cada celda tiene 20 observaciones. Un cliente nuevo inicia cada pareja y repite el resumen inmediatamente. Se cuentan solicitudes externas simuladas, incluidas identidad, matrículas, tres ventanas de tareas, actividad y tres lotes de 44 lecturas en total. El calentamiento mantiene solo lo que cada versión conserva normalmente. Las cifras en MiB corresponden al máximo de RSS muestreado después de las llamadas en el mismo proceso. No equivalen a asignaciones por consulta.
+
+| Latencia por petición | Estado | p50 anterior → nuevo, ms | p95 anterior → nuevo, ms | Solicitudes por consulta | RSS MiB | Errores |
+|---|---|---:|---:|---:|---:|---:|
+| 40 ms | Fría | 290.39 → 148.03 | 294.61 → 151.75 | 9 → 9 | 94.0 → 94.3 | 0 → 0 |
+| 40 ms | Caliente | 241.67 → 0.74 | 245.55 → 0.92 | 8 → 0 | 94.0 → 94.3 | 0 → 0 |
+| 220 ms | Fría | 913.28 → 683.95 | 915.05 → 685.55 | 9 → 9 | 94.9 → 95.0 | 0 → 0 |
+| 220 ms | Caliente | 691.07 → 0.64 | 693.05 → 0.70 | 8 → 0 | 94.9 → 95.0 | 0 → 0 |
+
+Se cronometró la construcción del resumen con cliente HTTP y respuestas sintéticas de latencia fija. Se excluyen arranque, llavero, persistencia real, transporte de chat, túnel, red institucional, variación del proveedor y tiempo de razonamiento del asistente. La respuesta caliente conserva la fecha observada de la instantánea. `refresh: true` evita reutilizarla. Una repetición después de vencer la caché requiere nuevas solicitudes. La lectura fría conserva el número de peticiones y mejora por ejecución concurrente.
+
+## Reproducción
+
+Prepara una copia limpia con Node 26 y pnpm 10.34.9. Instala con el lockfile y audita las dependencias antes de aislarla. Ejecuta el resto en un entorno desechable sin conexión externa, perfil de navegador, configuración, credenciales ni llaveros. En la prueba local se usaron un espacio de red separado, un directorio personal temporal y datos ficticios. La prueba del paquete extrae un `npm pack` nuevo y enlaza las dependencias instaladas con el lockfile. No contacta el registro.
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm audit
+npm run build
+npm run typecheck
+npm run lint
+npm run test:only
+npm run test:coverage
+npm run catalog:check
+npm run test:package
+npm run benchmark
+```
+
+Para comparar, crea otro árbol con `git worktree add --detach ../student-base b077bc6`. Instala sus propias dependencias bloqueadas, compila y ejecuta desde esa raíz `node ../student-candidate/scripts/benchmark.mjs 20` apuntando al mismo script del candidato. Para repetir la medición de catálogo de una base, copia el script `scripts/catalog.mjs` dentro de esa copia desechable y ejecútalo allí con `--measure`. El generador usa el SDK instalado en ese árbol.
+
+## Resultados y límites
+
+- El original pasó 144 pruebas en serie. Una ejecución inicial concurrente con otros árboles falló en el tiempo de espera de la prueba de recursos. El fork de partida pasó 199 pruebas. La nueva prueba stdio espera todos los IDs esperados sin depender del tiempo fijo.
+- El candidato pasó 273 pruebas del núcleo, sin omisiones. La primera migración detectó una incompatibilidad con dos respuestas de prueba sin secciones y un filtro de filas. Se añadió una prueba negativa de respuesta malformada. La prueba heredada que esperaba éxito para un intento ilegible ahora exige incertidumbre y conserva la referencia. El contrato también distingue la adopción de otro inicio de sesión de la renovación verificada y un 404 de una página válida sin intentos.
+- La cobertura medida con Node sobre JavaScript compilado incluye CLI, inicio de sesión, navegadores y componentes de compatibilidad. Se midió un 67,21 % de líneas, un 76,36 % de ramas y un 79,92 % de funciones. La validación del paquete, realizada aparte, comprueba los catálogos de 87, 33 y 42 herramientas y llamadas positivas y parciales. En el laboratorio se simularon 403, 429, 5xx, caída de conexión, respuesta perdida, múltiples clientes, reinicio, MFA, aislamiento, cambio de hora y archivos de 24 MiB. No se ejecutaron acciones reales.
+- G6 sigue pendiente. Los ensayos sintéticos no acreditan una renovación del proveedor, visibilidad de todos los campos, aceptación de escrituras ni conectividad desde una instalación remota. Consulta [el protocolo autorizado](operacion.md).
