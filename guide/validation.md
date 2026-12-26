@@ -24,18 +24,20 @@ Se midió el registro por stdio, con `initialize`, todas las páginas de `tools/
 | Distribución | El lint repetía la comprobación de tipos y las pruebas stdio esperaban 2,5 segundos fijos | Oxlint, espera por respuesta con límite, prueba del paquete extraído y comprobación de catálogo y esquemas en CI |
 | Dependencias | Hono 4.13.23 tenía una alerta baja en un adaptador Lambda | Lock actualizado a 4.13.28. El transporte probado es stdio. Auditoría sin alertas conocidas durante la revisión |
 
+El módulo opcional de [vista previa para Notion](notion.md) acepta resúmenes de solo lectura en memoria. La prueba de integración usa el resultado del generador diario y comprueba que la vista previa no realiza consultas adicionales. Las simulaciones cubren reintentos, modificaciones humanas, ediciones simultáneas y datos ausentes.
+
 ## Medición de once cursos sintéticos
 
 Linux x64, AMD A6-3400M, Node 26.13.1, pnpm 10.34.9. Se usó el mismo generador en las dos revisiones. Cada celda tiene 20 observaciones. Un cliente nuevo inicia cada pareja y repite el resumen inmediatamente. Se cuentan solicitudes externas simuladas, incluidas identidad, matrículas, tres ventanas de tareas, actividad y tres lotes de 44 lecturas en total. El calentamiento mantiene solo lo que cada versión conserva normalmente. Las cifras en MiB corresponden al máximo de RSS muestreado después de las llamadas en el mismo proceso. No equivalen a asignaciones por consulta.
 
 | Latencia por petición | Estado | p50 anterior → nuevo, ms | p95 anterior → nuevo, ms | Solicitudes por consulta | RSS MiB | Errores |
 |---|---|---:|---:|---:|---:|---:|
-| 40 ms | Fría | 290.39 → 148.03 | 294.61 → 151.75 | 9 → 9 | 94.0 → 94.3 | 0 → 0 |
-| 40 ms | Caliente | 241.67 → 0.74 | 245.55 → 0.92 | 8 → 0 | 94.0 → 94.3 | 0 → 0 |
-| 220 ms | Fría | 913.28 → 683.95 | 915.05 → 685.55 | 9 → 9 | 94.9 → 95.0 | 0 → 0 |
-| 220 ms | Caliente | 691.07 → 0.64 | 693.05 → 0.70 | 8 → 0 | 94.9 → 95.0 | 0 → 0 |
+| 40 ms | Fría | 290.39 → 147.89 | 294.61 → 150.74 | 9 → 9 | 94.0 → 93.3 | 0 → 0 |
+| 40 ms | Caliente | 241.67 → 0.72 | 245.55 → 0.88 | 8 → 0 | 94.0 → 93.4 | 0 → 0 |
+| 220 ms | Fría | 913.28 → 683.94 | 915.05 → 685.05 | 9 → 9 | 94.9 → 94.0 | 0 → 0 |
+| 220 ms | Caliente | 691.07 → 0.64 | 693.05 → 0.70 | 8 → 0 | 94.9 → 94.0 | 0 → 0 |
 
-Se cronometró la construcción del resumen con cliente HTTP y respuestas sintéticas de latencia fija. Se excluyen arranque, llavero, persistencia real, transporte de chat, túnel, red institucional, variación del proveedor y tiempo de razonamiento del asistente. La respuesta caliente conserva la fecha observada de la instantánea. `refresh: true` evita reutilizarla. Una repetición después de vencer la caché requiere nuevas solicitudes. La lectura fría conserva el número de peticiones y mejora por ejecución concurrente.
+La tabla muestra la última ejecución completa. En una medición anterior del candidato, las medianas frías fueron 148,03 y 683,95 ms respectivamente. Se cronometró la construcción del resumen con cliente HTTP y respuestas sintéticas de latencia fija. Se excluyen arranque, llavero, persistencia real, transporte de chat, túnel, red institucional, variación del proveedor y tiempo de razonamiento del asistente. La respuesta caliente conserva la fecha observada de la instantánea. `refresh: true` evita reutilizarla. Una repetición después de vencer la caché requiere nuevas solicitudes. La lectura fría conserva el número de peticiones y mejora por ejecución concurrente.
 
 ## Reproducción
 
@@ -59,6 +61,6 @@ Para comparar, crea otro árbol con `git worktree add --detach ../student-base b
 ## Resultados y límites
 
 - El original pasó 144 pruebas en serie. Una ejecución inicial concurrente con otros árboles falló en el tiempo de espera de la prueba de recursos. El fork de partida pasó 199 pruebas. La nueva prueba stdio espera todos los IDs esperados sin depender del tiempo fijo.
-- El candidato pasó 273 pruebas del núcleo, sin omisiones. La primera migración detectó una incompatibilidad con dos respuestas de prueba sin secciones y un filtro de filas. Se añadió una prueba negativa de respuesta malformada. La prueba heredada que esperaba éxito para un intento ilegible ahora exige incertidumbre y conserva la referencia. El contrato también distingue la adopción de otro inicio de sesión de la renovación verificada y un 404 de una página válida sin intentos.
-- La cobertura medida con Node sobre JavaScript compilado incluye CLI, inicio de sesión, navegadores y componentes de compatibilidad. Se midió un 67,21 % de líneas, un 76,36 % de ramas y un 79,92 % de funciones. La validación del paquete, realizada aparte, comprueba los catálogos de 87, 33 y 42 herramientas y llamadas positivas y parciales. En el laboratorio se simularon 403, 429, 5xx, caída de conexión, respuesta perdida, múltiples clientes, reinicio, MFA, aislamiento, cambio de hora y archivos de 24 MiB. No se ejecutaron acciones reales.
+- El candidato pasó las 280 pruebas de la suite completa, sin omisiones. El núcleo tenía 273 pruebas antes del adaptador. Se añadieron seis pruebas del adaptador y otra de diagnósticos de red. La primera migración detectó una incompatibilidad con dos respuestas de prueba sin secciones y un filtro de filas. Se añadió una prueba negativa de respuesta malformada. La prueba heredada que esperaba éxito para un intento ilegible ahora exige incertidumbre y conserva la referencia. El contrato también distingue la adopción de otro inicio de sesión de la renovación verificada y un 404 de una página válida sin intentos.
+- La cobertura medida con Node sobre JavaScript compilado incluye CLI, inicio de sesión, navegadores y componentes de compatibilidad. Se midió un 67,72 % de líneas, un 76,98 % de ramas y un 80,14 % de funciones. La validación del paquete, realizada aparte, comprueba los catálogos de 87, 33 y 42 herramientas y llamadas positivas y parciales. En el laboratorio se simularon 403, 429, 5xx, caída de conexión, respuesta perdida, múltiples clientes, reinicio, MFA, aislamiento, cambio de hora y archivos de 24 MiB. No se ejecutaron acciones reales.
 - G6 sigue pendiente. Los ensayos sintéticos no acreditan una renovación del proveedor, visibilidad de todos los campos, aceptación de escrituras ni conectividad desde una instalación remota. Consulta [el protocolo autorizado](operacion.md).

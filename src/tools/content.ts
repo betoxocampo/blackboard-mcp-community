@@ -1,3 +1,4 @@
+import { note } from '../lib/operation.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getClient, guard, text, table, when, clip, section, relativeDue } from './helpers.js';
@@ -212,7 +213,8 @@ export function registerContentTools(server: McpServer): void {
             { field: 'due', value: when(col.dueDate) },
             { field: 'attempts allowed', value: col.multipleAttempts },
           ]);
-        } catch {
+        } catch (error) {
+          note('linked column', error);
           gradeInfo = `_Linked gradebook column ${columnId} could not be read._`;
         }
       }
@@ -259,7 +261,8 @@ export function registerContentTools(server: McpServer): void {
         try {
           const kids = await client.listChildren(courseId, contentId, { limit: 200 });
           children = table(kids.map((c) => contentRow(c, false)));
-        } catch {
+        } catch (error) {
+          note('child items', error);
           children = '_Children could not be listed._';
         }
       }
@@ -334,7 +337,7 @@ export function registerContentTools(server: McpServer): void {
           nodes = await client.walkContents(id, { maxNodes: 400 });
         } catch (err) {
           // One inaccessible course must not sink the whole search.
-          searched.push(`${labels.get(id) ?? id} (failed: ${(err as Error).message})`);
+          searched.push(`${labels.get(id) ?? id} (failed: ${note('content search', err)})`);
           continue;
         }
         searched.push(labels.get(id) ?? id);

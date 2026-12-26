@@ -1,3 +1,4 @@
+import { note } from '../lib/operation.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -90,7 +91,7 @@ export function registerCourseTools(server: McpServer): void {
         });
         live = secs > 0 ? 'Session is **live**.' : 'Session has **expired**. Run `blackboard-mcp-community auth login`.';
       } catch (err) {
-        live = `Could not reach Blackboard to verify: ${(err as Error).message}`;
+        live = `Could not reach Blackboard to verify: ${note('session status', err)}`;
       }
 
       return text(`${live}\n\n${table(rows)}`);
@@ -215,7 +216,8 @@ export function registerCourseTools(server: McpServer): void {
               available: t.isAvailable === false ? 'no' : 'yes',
             })),
           );
-        } catch {
+        } catch (error) {
+          note('course tools', error);
           tools = '_Course tools unavailable for this course._';
         }
       }

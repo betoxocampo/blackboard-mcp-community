@@ -400,7 +400,8 @@ export class BlackboardClient {
     if (cached) return cached;
     try {
       return courseLabel(await this.getCourse(courseId));
-    } catch {
+    } catch (error) {
+      note('course label', error);
       return courseId;
     }
   }
@@ -888,7 +889,10 @@ export class BlackboardClient {
       grades = await this.getColumnGrades(courseId, columnId, userId);
     } catch (err) {
       const code = err instanceof BlackboardError ? err.code : '';
-      if (code === 'NOT_FOUND') return { submitted: null, status: 'GRADE_LOOKUP_UNAVAILABLE' };
+      if (code === 'NOT_FOUND') {
+        note('submission grades', err);
+        return { submitted: null, status: 'GRADE_LOOKUP_UNAVAILABLE' };
+      }
       throw err;
     }
 

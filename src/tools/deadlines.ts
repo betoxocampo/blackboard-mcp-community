@@ -1,3 +1,4 @@
+import { note } from '../lib/operation.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
@@ -39,7 +40,7 @@ export function registerDeadlineTools(server: McpServer): void {
       const items = await client.listTodo({ since, until });
 
       // Resolve course names once, from the membership list already cached.
-      await client.listCourses({ availableOnly: false }).catch(() => []);
+      await client.listCourses({ availableOnly: false }).catch(error => { note('memberships', error); });
       const named = await Promise.all(
         items.map(async (i) => ({
           ...i,

@@ -356,7 +356,7 @@ export class HttpClient {
       });
     } catch (err) {
       if (signal.aborted) {
-        throw new BlackboardError('NETWORK', `Request to ${url.pathname} timed out.`, {
+        throw new BlackboardError('NETWORK', 'Blackboard request timed out.', {
           hint: 'The tenant may be slow or unreachable. Try again, or raise timeoutMs.',
           cause: err,
         });
@@ -398,16 +398,15 @@ export class HttpClient {
       // Blackboard uses 403 both for "expired" and for genuine permission gaps.
       const text = await res.text().catch(() => '');
       if (/session (?:has )?expired|not authenticated|sign in required|login required/i.test(text) || this.looksLikeLogin(text) || res.status === 401) throw sessionExpired();
-      throw new BlackboardError('FORBIDDEN', `Access denied for ${url.pathname}.`, {
+      throw new BlackboardError('FORBIDDEN', 'Access denied for this resource.', {
         status: res.status,
         hint: 'Your account may not have permission for this course or resource.',
-        detail: text.slice(0, 400),
       });
     }
 
     if (res.status === 404) {
       if (opts.allowNotFound) return { status: 404, headers: res.headers, url: res.url, body: res };
-      throw new BlackboardError('NOT_FOUND', `Not found: ${url.pathname}`, { status: 404 });
+      throw new BlackboardError('NOT_FOUND', 'Resource not found.', { status: 404 });
     }
 
     if (res.status === 429) {
@@ -420,16 +419,15 @@ export class HttpClient {
 
     if (res.status >= 500) {
       if (res.headers.has('retry-after')) this.defer(res.headers.get('retry-after'));
-      throw new BlackboardError('UPSTREAM', `Blackboard returned ${res.status} for ${url.pathname}.`, {
+      throw new BlackboardError('UPSTREAM', `Blackboard returned ${res.status}.`, {
         status: res.status,
       });
     }
 
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new BlackboardError('UPSTREAM', `Unexpected ${res.status} for ${url.pathname}.`, {
+      await res.body?.cancel().catch(() => {});
+      throw new BlackboardError('UPSTREAM', `Unexpected Blackboard response ${res.status}.`, {
         status: res.status,
-        detail: text.slice(0, 400),
       });
     }
 

@@ -442,7 +442,7 @@ export function registerFileTools(server: McpServer): void {
             path: isAcademicProfile() ? dl.fileName : dl.path,
           });
         } catch (err) {
-          rows.push({ file: t.fileName, status: `failed: ${(err as Error).message}` });
+          rows.push({ file: t.fileName, status: `failed: ${note('attachment', err)}` });
         }
       }
 
@@ -501,7 +501,7 @@ export function registerFileTools(server: McpServer): void {
         } catch (err) {
           rows.push({
             file: clip(detail.fileName, 50),
-            status: `failed: ${clip((err as Error).message, 70)}`,
+            status: `failed: ${note('attachment', err)}`,
           });
         }
       }
@@ -562,7 +562,7 @@ export function registerFileTools(server: McpServer): void {
           });
           rows.push({ file: dl.fileName, size: fmtBytes(dl.bytes), path: isAcademicProfile() ? dl.fileName : dl.path, status: 'ok' });
         } catch (err) {
-          rows.push({ file: f.fileName, status: `failed: ${(err as Error).message}` });
+          rows.push({ file: f.fileName, status: `failed: ${note('attachment', err)}` });
         }
       }
 

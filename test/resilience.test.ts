@@ -206,3 +206,23 @@ test('membership continuation reaches historic courses and filters hidden rows o
   assert.equal((await c.listCourses({ includeHidden: true })).length, 2);
   assert.equal((await c.listCourses()).length, 1);
 });
+
+test('partial reads keep the timestamp and error code without echoing private diagnostics', async () => {
+  const { guard, text } = await import('../dist/tools/helpers.js');
+  const { note } = await import('../dist/lib/operation.js');
+  const network = Object.assign(new Error('private-hostname'), { code: 'ENOTFOUND' });
+  const partial = guard('partial', async () => {
+    note('schema', network);
+    note('schema', network);
+    return text('visible');
+  });
+  const result = await partial({});
+  assert.equal(result.structuredContent?.status, 'partial');
+  const issues = result.structuredContent?.issues as { checkedAt: string; code: string }[];
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0]?.code, 'NETWORK');
+  assert.ok(Date.parse(issues[0]!.checkedAt));
+  const failed = await guard('network', async () => { throw network; })({});
+  assert.equal(failed.isError, true);
+  assert.doesNotMatch(JSON.stringify([result, failed]), /private-hostname/);
+});

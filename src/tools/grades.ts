@@ -227,7 +227,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
       if (column.gradingSchemaId) {
         schema = await client
           .getGradeSchema(courseId, column.gradingSchemaId)
-          .catch(() => undefined);
+          .catch(error => { note('grading schema', error); return undefined; });
       }
       const letter = letterGrade(
         schema,
@@ -307,7 +307,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
               ].join('\n'),
             );
           } catch (err) {
-            blocks.push(`### Attempt ${id}\n\n_Could not read: ${(err as Error).message}_`);
+            blocks.push(`### Attempt ${id}\n\n_Could not read: ${note('attempt', err)}_`);
           }
         }
 
@@ -751,7 +751,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
     guard('bb_submission_status', async ({ courseId, columnId }) => {
       const client = await getClient();
       const [column, status] = await Promise.all([
-        client.getGradeColumn(courseId, columnId).catch(() => undefined),
+        client.getGradeColumn(courseId, columnId).catch(error => { note('column', error); return undefined; }),
         client.getSubmissionStatus(courseId, columnId),
       ]);
 
@@ -812,15 +812,13 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
       // Read the attempt first. Submitting something already submitted, or an
       // attempt that does not exist, should fail before any write is attempted.
       const before = await client.getAttempt(args.courseId, args.attemptId);
-      if (before.status && before.status !== 'IN_PROGRESS') {
+      if (before.status !== 'IN_PROGRESS') {
         throw new BlackboardError('FORBIDDEN', `This attempt is already ${before.status}.`, {
           hint: 'Only an IN_PROGRESS attempt can be submitted. Use bb_review_quiz_attempt to inspect what was recorded.',
         });
       }
 
-      const answered = await client
-        .listAttemptAnswers(args.courseId, args.attemptId)
-        .catch(() => []);
+      const answered = await client.listAttemptAnswers(args.courseId, args.attemptId);
       const blank = answered.filter(
         (a) => a.givenAnswer === undefined || a.givenAnswer === null,
       ).length;
@@ -870,7 +868,7 @@ export function registerGradeTools(server: McpServer, restricted = false): void 
 
       const column = await client.getGradeColumn(courseId, columnId);
       const attempt = await client.createDraftAttempt(courseId, columnId);
-      const answers = await client.listAttemptAnswers(courseId, attempt.id).catch(() => []);
+      const answers = await client.listAttemptAnswers(courseId, attempt.id);
 
       const rows = answers
         .sort(
