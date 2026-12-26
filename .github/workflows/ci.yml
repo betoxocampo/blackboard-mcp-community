@@ -46,3 +46,4 @@ jobs:
           cd extracted/blackboard-mcp-community-*/
           node setup.mjs --offline
           node dist/cli.js check --pack core
+          node dist/cli.js check --allow-writes

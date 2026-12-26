@@ -55,6 +55,30 @@ const LOGIN_PATH_MARKERS = [
   '/oidcAuth',
 ];
 
+// A 403 may be a login page or a permission error. A short prefix is enough
+// to check for login markers without buffering an unbounded error response.
+async function forbiddenPrefix(res: Response) {
+  const reader = res.body?.getReader();
+  if (!reader) return '';
+  let remaining = 32 * 1024;
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (remaining > 0) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value.subarray(0, remaining), { stream: true });
+      remaining -= value.byteLength;
+    }
+    return text + decoder.decode();
+  } catch {
+    return text;
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 function requestError(error: unknown): BlackboardError {
   const cause = error instanceof Error ? error.cause : undefined;
   const networkError = toBlackboardError(cause);
@@ -120,6 +144,7 @@ export class HttpClient {
   }
 
   private observeError(error: BlackboardError): BlackboardError {
+    if (['NOT_AUTHENTICATED', 'SESSION_EXPIRED', 'FORBIDDEN'].includes(error.code)) this.invalidate();
     this.recentErrors.push({ code: error.code, at: new Date().toISOString() });
     if (this.recentErrors.length > 8) this.recentErrors.shift();
     return error;
@@ -256,7 +281,13 @@ export class HttpClient {
       if (attempt > 0) {
         const backoff = Math.min(2 ** attempt * 400, 5_000) + Math.random() * 200;
         log.debug(`Retrying Blackboard request in ${Math.round(backoff)}ms`, { attempt });
-        await delay(backoff, undefined, { signal: operation.getStore()?.signal });
+        const signal = operation.getStore()?.signal;
+        try {
+          await delay(backoff, undefined, { signal });
+        } catch (error) {
+          checkSignal(signal);
+          throw error;
+        }
       }
       let jar = this.session.jar;
       try {
@@ -367,6 +398,12 @@ export class HttpClient {
     if (sendSession && !opts.forceAllowWrite && method!=='GET' && method!=='HEAD') this.invalidate();
     if (sendSession && res.ok && jar === this.session.jar) await this.absorbCookies(res, url.toString());
 
+    // Return the body to the caller on success or an explicitly requested 404.
+    // A redirect or rejected request must not leave a response stream open.
+    const loginPage = this.looksLikeLogin(new URL(res.url || url).pathname);
+    const discard = !res.ok && res.status !== 403 && !(res.status === 404 && opts.allowNotFound);
+    if (loginPage || discard) void res.body?.cancel().catch(() => {});
+
     // Manual redirect handling so we can re-authorise cookies per hop and
     // notice when we are being bounced to an SSO login page.
     if (res.status >= 300 && res.status < 400) {
@@ -392,12 +429,12 @@ export class HttpClient {
       }
     }
 
-    if (this.looksLikeLogin(new URL(res.url || url).pathname)) throw sessionExpired();
+    if (loginPage || res.status === 401) throw sessionExpired();
 
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 403) {
       // Blackboard uses 403 both for "expired" and for genuine permission gaps.
-      const text = await res.text().catch(() => '');
-      if (/session (?:has )?expired|not authenticated|sign in required|login required/i.test(text) || this.looksLikeLogin(text) || res.status === 401) throw sessionExpired();
+      const text = await forbiddenPrefix(res);
+      if (/session (?:has )?expired|not authenticated|sign in required|login required/i.test(text) || this.looksLikeLogin(text)) throw sessionExpired();
       throw new BlackboardError('FORBIDDEN', 'Access denied for this resource.', {
         status: res.status,
         hint: 'Your account may not have permission for this course or resource.',
@@ -425,7 +462,6 @@ export class HttpClient {
     }
 
     if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
       throw new BlackboardError('UPSTREAM', `Unexpected Blackboard response ${res.status}.`, {
         status: res.status,
       });
@@ -442,10 +478,13 @@ export class HttpClient {
   private async absorbCookies(res: Response, url: string): Promise<void> {
     const setCookies = res.headers.getSetCookie?.() ?? [];
     if (setCookies.length === 0) return;
+    const jar = this.session.jar;
     for (const raw of setCookies) {
-      await this.session.jar.setCookie(raw, url, { ignoreError: true });
+      await jar.setCookie(raw, url, { ignoreError: true });
     }
-    this.session.xsrfToken = await extractXsrf(this.session.jar, this.session.baseUrl);
+    const token = await extractXsrf(jar, this.session.baseUrl);
+    if (jar !== this.session.jar) return;
+    this.session.xsrfToken = token;
     if (this.session.user?.id) await this.session.persist();
   }
 

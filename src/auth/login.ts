@@ -88,10 +88,11 @@ export async function openBrowser(url: string): Promise<boolean> {
 
 function ask(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stderr });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    rl.once('close', () => reject(new BlackboardError('CANCELLED', 'No URL received. Run login in a terminal with --url.')));
     rl.question(question, (answer) => {
-      rl.close();
       resolve(answer);
+      rl.close();
     });
   });
 }
@@ -323,7 +324,7 @@ export async function login(
   // Importing from the browser asks the user nothing and is the only path that
   // captures the identity-provider cookies needed for silent refresh, so it is
   // tried first unless the caller explicitly wants the manual flow.
-  if (!opts.paste && !opts.cookie && !process.env.BLACKBOARD_COOKIE) {
+  if (!opts.noBrowser && !opts.paste && !opts.cookie && !process.env.BLACKBOARD_COOKIE) {
     try {
       const r = await loginFromBrowser({ url: opts.url, profileHint: opts.profile });
       return {

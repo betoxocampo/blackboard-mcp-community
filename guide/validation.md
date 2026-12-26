@@ -1,4 +1,17 @@
-# 0.7.0 · validación y notas de versión
+# Validación y notas de versión
+
+## 0.7.1
+
+- La terminal rechaza opciones desconocidas, repetidas o incompletas antes de tocar la sesión. `install generic` imprime JSON y `check --allow-writes` verifica el catálogo supervisado sin iniciar sesión.
+- `auth status` y `bb_session_status` distinguen identidad verificada, duración no informada y expiración. Un permiso denegado o una sesión vencida invalida las respuestas guardadas en memoria. Se comprueba la cuenta de nuevo antes de devolver un informe pendiente.
+- Se liberan las respuestas descartadas ante redirecciones y errores. En un 403 se inspeccionan los primeros 32 KiB para reconocer avisos de sesión caducada. Sin un indicio suficiente se informa de la denegación.
+- Se simplificó el README y se comprobaron sus enlaces locales y comandos. Al actualizar desde 0.7.0 conserva la carpeta de estado. Si un script dependía de una opción ignorada, revisa la ayuda con `node dist/cli.js --help`.
+
+En Debian 13 con Node 26.13.1, las 302 pruebas pasaron con y sin cobertura, sin omisiones. Sobre el JavaScript compilado se midieron 70,41 % de líneas, 77,49 % de ramas y 81,08 % de funciones. Pasaron compilación, tipos, lint, auditoría de dependencias, catálogo y prueba del paquete. Se comprobaron los ocho catálogos académicos con y sin acciones. Con el catálogo completo, un cliente MCP de prueba recibió 98 nombres únicos en modo supervisado, incluidos los informes nuevos, y pudo invocar el diagnóstico sin credenciales. El servidor conserva los recuentos de 0.7.0.
+
+Las pruebas se hicieron con datos ficticios y sin acceso institucional. El listado de una conversación abierta puede diferir del de un cliente nuevo. La renovación real sigue requiriendo la [validación institucional G6](operacion.md#validación-institucional-pendiente).
+
+## 0.7.0
 
 La versión pública 0.7.0 incluye la selección de cuentas locales, entradas para clientes, una guía de túnel privado, comprobación sin credenciales, instalación bloqueada y distribución ZIP. Conserva los tres catálogos del candidato. Los resultados de rendimiento y cobertura de más abajo corresponden al candidato `2609de5`. La comparación usa los commits completos de las dos bases públicas con instalación independiente, compilación desde el código y perfiles temporales.
 

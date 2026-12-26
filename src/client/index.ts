@@ -64,6 +64,7 @@ export class BlackboardClient {
   private selfCache: BbUser | null = null;
   private identityJar?: object;
   private verifiedUntil = 0;
+  private identityGeneration?: number;
   private courseNameCache = new Map<string, string>();
 
   constructor(
@@ -204,10 +205,11 @@ export class BlackboardClient {
     >({ path: expand('sessionTtl'), retries: 0, allowRefresh: false });
 
     const remaining = typeof res === 'number' ? res : typeof res?.timeBeforeTimeout === 'number'
-      ? Math.round(res.timeBeforeTimeout / 1000) : res?.seconds ?? res?.value;
+      ? Math.ceil(res.timeBeforeTimeout / 1000) : res?.seconds ?? res?.value;
     if (typeof remaining !== 'number' || !Number.isFinite(remaining)) {
       throw new BlackboardError('UPSTREAM', 'Blackboard did not report the session timeout.');
     }
+    if (remaining <= 0) this.http.invalidate();
     return remaining;
   }
 
@@ -285,17 +287,25 @@ export class BlackboardClient {
 
   async whoami(): Promise<BbUser> {
     await this.http.adoptStoredSession?.();
-    if (this.selfCache && this.identityJar === this.http.session.jar && Date.now() < this.verifiedUntil) return this.selfCache;
+    if (
+      this.selfCache &&
+      this.selfCache.id === this.http.session.user?.id &&
+      this.identityJar === this.http.session.jar &&
+      this.identityGeneration === this.http.generation &&
+      Date.now() < this.verifiedUntil
+    ) return this.selfCache;
     this.courseNameCache.clear();
     const user = await this.http.json<BbUser>({
       path: expand('self'),
       query: { expand: 'systemRoles,insRoles' },
     });
     if (!user?.id || (this.http.session.user?.id && user.id !== this.http.session.user.id)) {
+      this.http.invalidate();
       throw new BlackboardError('NOT_AUTHENTICATED', 'Blackboard did not verify the configured account.');
     }
     this.selfCache = user;
     this.identityJar = this.http.session.jar;
+    this.identityGeneration = this.http.generation;
     this.verifiedUntil = Date.now() + 60_000;
     this.http.session.user = {
       id: user.id,

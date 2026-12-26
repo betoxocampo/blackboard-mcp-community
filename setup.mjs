@@ -55,8 +55,9 @@ run(process.execPath, ['dist/cli.js', 'check']);
 console.log(
   [
     'Preparado · Ready. Use one private account name per campus.',
-    '1. node dist/cli.js auth login --account campus --url https://your-campus.example.edu',
-    '2. node dist/cli.js install chatgpt --account campus',
+    '1. node dist/cli.js auth login --account campus --url https://tu-universidad.example.edu',
+    '2. node dist/cli.js auth status --account campus',
+    '3. node dist/cli.js install chatgpt --account campus',
     '   node dist/cli.js install generic --account campus',
     'Replace the example URL. Never share a login or tunnel. See README.md.',
   ].join('\n'),

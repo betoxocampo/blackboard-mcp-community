@@ -2,7 +2,7 @@
 
 ## Versión pública descargable
 
-Sigue el [inicio rápido](../README.md) para la versión compilada y [la guía de ChatGPT](chatgpt.md) si usas el túnel. En Debian sin escritorio inicia sesión en un equipo de confianza. Si tu institución permite importar la sesión manualmente, usa en una terminal privada del servidor `node dist/cli.js auth login --account campus --paste --no-browser --url https://your-campus.example.edu` con el origen real. La entrada manual está oculta. Nunca pongas datos de sesión en argumentos, archivos de texto o conversaciones. Esta ruta normalmente exige una nueva importación al expirar.
+Sigue el [inicio rápido](../README.md) para la versión compilada y [la guía de ChatGPT](chatgpt.md) si usas el túnel. En Debian sin escritorio inicia sesión en un equipo de confianza. Si tu institución permite importar la sesión manualmente, usa en una terminal privada del servidor `node dist/cli.js auth login --account campus --paste --no-browser --url https://tu-universidad.example.edu` con el origen real. La entrada manual está oculta. Nunca pongas datos de sesión en argumentos, archivos de texto o conversaciones. Esta ruta normalmente exige una nueva importación al expirar.
 
 Cada entrada generada apunta a la ruta absoluta del ejecutable, la compilación y la raíz de estado. Cuando uses `--account` conserva ese nombre al consultar el estado o cerrar sesión. Los nombres locales empiezan con una letra minúscula y aceptan letras minúsculas, cifras, guion o guion bajo, hasta 32 caracteres. Para impedir que otra cuenta se herede del entorno, las cuentas con nombre toman el origen del login o de su propia configuración. Las cuentas con nombre separan claves, sesiones, descargas y bases locales. Si actualizas desde una instalación existente sin nombre, sigue sin usar `--account` para conservar su estado.
 
@@ -13,7 +13,7 @@ Puedes probar `node dist/cli.js install generic --account campus --pack planning
 Mantén el cliente actual y su configuración hasta terminar la comprobación. Usa un directorio nuevo, Node.js 26 y pnpm 10.34.9. El árbol incluye el lockfile. No hace falta instalar el servidor globalmente.
 
 ```sh
-git clone --branch v0.7.0 https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
+git clone --branch v0.7.1 https://github.com/betoxocampo/blackboard-mcp-community.git student-candidate
 cd student-candidate
 git rev-parse HEAD
 npm install --global --ignore-scripts pnpm@10.34.9
@@ -25,6 +25,20 @@ node dist/cli.js install codex
 ```
 
 Verifica el SHA revisado antes de iniciar la nueva versión. El comando de instalación imprime la entrada `blackboard_community` con el ejecutable y la ruta absoluta de esta compilación. Para probar sin reemplazar una entrada existente utiliza un cliente desechable separado. Conserva las rutas que genere tu máquina. No compartas su salida.
+
+## Elegir las herramientas
+
+El perfil académico predeterminado permite 87 consultas de solo lectura. Para comprobar el catálogo sin conectarte a Blackboard, ejecuta `node dist/cli.js check`. Si tu cliente usa acciones supervisadas, prueba `node dist/cli.js check --allow-writes`. La prueba usa un directorio vacío y solo invoca la herramienta de diagnóstico. También puedes agregar `--pack core` para probar el catálogo reducido. El resultado indica lo que anuncia el servidor con esas opciones. El catálogo de una conversación abierta puede ser anterior.
+
+| Selección | Lectura | Acciones supervisadas | Compatibilidad avanzada |
+|---|---:|---:|---:|
+| Todas las consultas | 87 | 98 | 96 |
+| `--pack core` | 33 | 44 | 42 |
+| Un grupo adicional | 42 | 53 | 51 |
+
+Los grupos son `campus`, `planning`, `materials`, `marks`, `work` y `community`. Hay 108 herramientas distintas en total. El perfil avanzado `standard` conserva las consultas genéricas de lectura y herramientas de evaluaciones del proyecto original. Evita este perfil para un asistente estudiantil.
+
+Para generar una configuración académica con acciones, añade `--allow-writes` a `install`. Exige siempre la vista previa exacta y la aprobación expresa de su dueño en otro turno antes de confirmar mensajes, publicaciones o entregas. El servidor no puede certificar quién dio la aprobación en el chat. Mantén las acciones desactivadas en tareas automáticas. Consulta [los límites](coverage.md), [las pruebas](validation.md) y [la vista previa opcional para Notion](notion.md).
 
 ## Configurar la cuenta
 

@@ -21,7 +21,7 @@ interface RpcResponse {
  * Runs against a throwaway state directory so the suite can never read or
  * mutate a real stored session.
  */
-async function rpc(requests: Array<Record<string, unknown>>, profile = 'standard'): Promise<RpcResponse[]> {
+async function rpc(requests: Array<Record<string, unknown>>, profile = 'standard', actions = false): Promise<RpcResponse[]> {
   const home = mkdtempSync(join(tmpdir(), 'bbmcp-test-'));
   const child = spawn(process.execPath, [cli], {
     env: {
@@ -32,7 +32,9 @@ async function rpc(requests: Array<Record<string, unknown>>, profile = 'standard
       // Guarantee no inherited configuration leaks in.
       BLACKBOARD_URL: '',
       BLACKBOARD_COOKIE: '',
-      BLACKBOARD_MCP_ACADEMIC_ACTIONS: '',
+      BLACKBOARD_MCP_ACADEMIC_ACTIONS: actions ? '1' : '',
+      BLACKBOARD_MCP_PACK: 'all',
+      BLACKBOARD_MCP_LOCAL_PROBE: '',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -279,4 +281,27 @@ test('the submission tool is declared as destructive and demands confirmation', 
   assert.ok(answer, 'bb_save_quiz_answer should be registered');
   assert.equal(answer.annotations?.readOnlyHint, false);
   assert.equal(answer.annotations?.destructiveHint, false);
+});
+
+test('tunnel discovery with supervised actions includes all 98 names and the new reports', async () => {
+  const _meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const replies = await rpc([
+    {jsonrpc:'2.0',id:1,method:'server/discover',params:{_meta}},
+    {jsonrpc:'2.0',id:2,method:'tools/list',params:{_meta}},
+    {jsonrpc:'2.0',id:3,method:'tools/call',params:{_meta,name:'bb_health_status',arguments:{}}},
+  ], 'academic', true);
+  const listing = replies.find(row=>row.id===2)?.result;
+  assert.equal(listing?.resultType,'complete');
+  const tools = listing?.tools as {name:string}[];
+  const names = new Set(tools.map(tool => tool.name));
+  assert.equal(names.size,98);
+  assert.equal(tools.length,names.size);
+  for (const name of ['bb_confirm_action','bb_syllabus_locator','bb_deadline_during_event','bb_submission_ledger']) assert.ok(names.has(name));
+  assert.ok(!names.has('bb_raw_request'));
+  const health = replies.find(row=>row.id===3)?.result?.structuredContent as Record<string,unknown>;
+  assert.equal(health.academicActions,true);
+  assert.equal(health.authentication,'unconfigured');
 });

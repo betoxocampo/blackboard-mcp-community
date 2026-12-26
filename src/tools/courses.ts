@@ -55,7 +55,7 @@ export function registerCourseTools(server: McpServer): void {
     {
       title: 'Blackboard session status',
       description:
-        'Reports how much longer the stored Blackboard session is valid, when it was captured, and which cookies it holds. Call this when other tools start failing with session errors.',
+        'Checks the stored identity, lifetime when available and last verified renewal. No cookie values are returned.',
       inputSchema: {
         keepAlive: z
           .boolean()
@@ -80,20 +80,25 @@ export function registerCourseTools(server: McpServer): void {
         { field: 'writes', value: config.allowWrites ? 'enabled' : 'disabled (read-only)' },
       ];
 
-      let live = '';
-      try {
-        const client = await getClient();
-        if (keepAlive) await client.keepAlive();
-        const secs = await client.sessionSecondsRemaining();
-        rows.push({
-          field: 'expires in',
-          value: secs > 0 ? `${Math.round(secs / 60)} min` : 'expired',
-        });
-        live = secs > 0 ? 'Session is **live**.' : 'Session has **expired**. Run `blackboard-mcp-community auth login`.';
-      } catch (err) {
-        live = `Could not reach Blackboard to verify: ${note('session status', err)}`;
+      if (keepAlive) {
+        try {
+          await (await getClient()).keepAlive();
+        } catch (err) {
+          note('keep alive', err);
+        }
       }
-
+      const health = await readHealthStatus();
+      for (const code of health.probeErrors) note('session status', code);
+      const live = health.authentication === 'valid'
+        ? 'Identity verified.'
+        : health.authentication === 'reauth_required'
+          ? 'Session needs verification. Check bb_health_status before signing in again.'
+          : 'Could not verify the session.';
+      rows.push({
+        field: 'expires in',
+        value: health.ttlSeconds === null ? 'unavailable' : health.ttlSeconds <= 0
+          ? 'expired' : Math.ceil(health.ttlSeconds / 60) + ' min',
+      });
       return text(`${live}\n\n${table(rows)}`);
     }),
   );

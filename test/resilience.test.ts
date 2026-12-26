@@ -31,7 +31,9 @@ test('concurrency is bounded across a burst and provider throttling applies to o
     peak = Math.max(peak, ++active);
     await delay(15);
     active--;
-    return calls <= 9 ? Response.json({}) : new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+    return calls <= 9
+      ? Response.json({})
+      : new Response('', { status: 429, headers: { 'Retry-After': '60' } });
   });
   await Promise.all(Array.from({ length: 9 }, () => c.http.json({ path: '/ok' })));
   assert.equal(peak, 4);
@@ -46,7 +48,10 @@ test('Retry-After supports HTTP dates on 503, including long waits', async (t) =
     globalThis,
     'fetch',
     async () =>
-      new Response('', { status: 503, headers: { 'Retry-After': new Date(Date.now() + 60_000).toUTCString() } }),
+      new Response('', {
+        status: 503,
+        headers: { 'Retry-After': new Date(Date.now() + 60_000).toUTCString() },
+      }),
   );
   await assert.rejects(c.http.json({ path: '/offline' }), { status: 503 });
   await assert.rejects(c.http.json({ path: '/other' }), { code: 'RATE_LIMITED' });
@@ -89,7 +94,10 @@ test('redirects carry neither private query nor credentials to an allowed file h
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     if (++calls === 1)
-      return new Response(null, { status: 302, headers: { location: 'https://media.example.invalid/document' } });
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://media.example.invalid/document' },
+      });
     assert.equal(url.search, '');
     assert.equal(new Headers(init.headers).has('cookie'), false);
     assert.equal(new Headers(init.headers).has('authorization'), false);
@@ -222,7 +230,203 @@ test('partial reads keep the timestamp and error code without echoing private di
   assert.equal(issues.length, 1);
   assert.equal(issues[0]?.code, 'NETWORK');
   assert.ok(Date.parse(issues[0]!.checkedAt));
-  const failed = await guard('network', async () => { throw network; })({});
+  const failed = await guard('network', async () => {
+    throw network;
+  })({});
   assert.equal(failed.isError, true);
   assert.doesNotMatch(JSON.stringify([result, failed]), /private-hostname/);
+});
+
+test('a denied read or expiry evicts a warm result immediately', async (t) => {
+  const c = await client();
+  let count = 0;
+  const get = () =>
+    snapshot(
+      c,
+      'report',
+      async () => ++count,
+      15000,
+      () => true,
+    );
+  assert.equal((await get()).value, 1);
+  assert.equal((await get()).cached, true);
+  let status = 403;
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status }));
+  for (const [code, value] of [
+    [403, 2],
+    [401, 3],
+  ] as const) {
+    status = code;
+    await assert.rejects(c.http.json({ path: '/course', allowRefresh: false, retries: 0 }));
+    assert.equal((await get()).value, value);
+    assert.equal((await get()).cached, true);
+  }
+});
+
+test('a new account cannot receive the previous account’s in-flight result', async () => {
+  const c = await client();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const inFlight = snapshot(
+    c,
+    'report',
+    async () => {
+      started.resolve();
+      await release.promise;
+      return 'previous';
+    },
+    15000,
+    () => true,
+  );
+  await started.promise;
+  c.http.session.user = { id: '_2_1' };
+  release.resolve();
+  await assert.rejects(inFlight, { code: 'NOT_AUTHENTICATED' });
+});
+
+test('an identity mismatch invalidates the prior identity and the snapshot', async (t) => {
+  const c = await client();
+  t.mock.method(c.http.session, 'persist', async () => {});
+  let owner = '_1_1';
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ id: owner }));
+  assert.equal(await c.selfId(), owner);
+  let n = 0;
+  const get = () =>
+    snapshot(
+      c,
+      'grades',
+      async () => ++n,
+      15000,
+      () => true,
+    );
+  assert.equal((await get()).value, 1);
+  owner = '_2_1';
+  const { readHealthStatus } = await import('../dist/tools/health.js');
+  const check = await readHealthStatus(async () => c);
+  assert.ok(check.probeErrors.includes('ACCOUNT_MISMATCH'));
+  await assert.rejects(c.selfId(), { code: 'NOT_AUTHENTICATED' });
+  assert.equal((await get()).cached, false);
+});
+
+test('interrupted retry waits preserve the request cancellation code', async (t) => {
+  const c = await client();
+  const controller = new AbortController();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    setTimeout(() => controller.abort(), 25);
+    return new Response('busy', { status: 503 });
+  });
+  await assert.rejects(
+    operation.run({ signal: controller.signal, issues: [] }, () =>
+      c.http.json({ path: '/course', retries: 1 }),
+    ),
+    { code: 'CANCELLED' },
+  );
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('rejected HTTP requests release streams and a 403 reads only a bounded prefix', async (t) => {
+  const cancelled: number[] = [];
+  let status = 302;
+  let pulls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const code = status;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(8192));
+        if (pulls > 12) controller.close();
+      },
+      cancel() {
+        cancelled.push(code);
+      },
+    });
+    return new Response(body, {
+      status: code,
+      headers: { location: '/webapps/login/' },
+    });
+  });
+  for (const [responseCode, code] of [
+    [302, 'SESSION_EXPIRED'],
+    [401, 'SESSION_EXPIRED'],
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+    [429, 'RATE_LIMITED'],
+    [503, 'UPSTREAM'],
+  ] as const) {
+    const c = await client();
+    pulls = 0;
+    status = responseCode;
+    await assert.rejects(c.http.json({ path: '/course', allowRefresh: false, retries: 0 }), { code });
+    assert.equal(cancelled.at(-1), responseCode);
+    assert.ok(pulls <= 5);
+  }
+});
+
+test('explicit 404 access keeps the body, and a split 403 login marker still means expired', async (t) => {
+  const c = await client();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('not here', { status: 404 }));
+  assert.equal(await c.http.text({ path: '/optional', allowNotFound: true }), 'not here');
+  fetch.mock.mockImplementation(
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.from('session has ex'));
+            controller.enqueue(Buffer.from('pired'));
+            controller.close();
+          },
+        }),
+        { status: 403 },
+      ),
+  );
+  await assert.rejects(c.http.json({ path: '/course', allowRefresh: false }), { code: 'SESSION_EXPIRED' });
+});
+
+test('a positive sub-second lifetime stays positive and zero invalidates cached identity', async (t) => {
+  const c = await client();
+  let ttl = 15;
+  let checks = 0;
+  t.mock.method(c.http.session, 'persist', async () => {});
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    if (url.pathname.endsWith('/users/me')) {
+      checks++;
+      return Response.json({ id: c.http.session.user?.id });
+    }
+    return Response.json({ timeBeforeTimeout: ttl });
+  });
+  assert.equal(await c.selfId(), '_1_1');
+  assert.equal(await c.sessionSecondsRemaining(), 1);
+  assert.equal(await c.selfId(), '_1_1');
+  assert.equal(checks, 1);
+  ttl = 0;
+  assert.equal(await c.sessionSecondsRemaining(), 0);
+  assert.equal(await c.selfId(), '_1_1');
+  assert.equal(checks, 2);
+  c.http.session.user = { id: '_2_1' };
+  assert.equal(await c.selfId(), '_2_1');
+  assert.equal(checks, 3);
+});
+
+test('rotation between cache lookup and delivery reloads a warm entry once', async (t) => {
+  const c = await client();
+  let count = 0;
+  const read = () =>
+    snapshot(
+      c,
+      'marks',
+      async () => ++count,
+      15000,
+      () => true,
+    );
+  await read();
+  let adoptions = 0;
+  t.mock.method(c.http, 'adoptStoredSession', async () => {
+    if (++adoptions === 2) c.http.invalidate();
+    return false;
+  });
+  const result = await read();
+  assert.equal(result.cached, false);
+  assert.equal(result.value, 2);
+  assert.equal((await read()).cached, true);
+  assert.equal(count, 2);
 });

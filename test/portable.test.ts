@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -160,4 +160,123 @@ test('named accounts keep distinct keys and state, and key reads never replace a
   configureStudent({ root: base, account: 'first' });
   assert.equal(keychainAccount(), first);
   assert.deepEqual(await resolveKey(false), a);
+});
+
+test('CLI rejects mistakes before touching an account or an unrelated client', () => {
+  const cli = serverEntry().args[0]!;
+  const dir = mkdtempSync(join(root, 'typo-'));
+  const stored = join(dir, 'session.enc');
+  writeFileSync(stored, 'sentinel');
+  for (const args of [
+    ['auth', 'logout', '--acount', 'school'],
+    ['auth', 'logout', '--account'],
+    ['auth', 'logout', 'school'],
+    ['auth', 'logout', '--purge=false'],
+    ['auth', 'logout', '--account=school', '--account', 'other'],
+    ['auth', 'login', '--url', '--account', 'school'],
+    ['auth', 'login', '--no-browser', '--paste'],
+    ['install', '--write', 'codex', '--unknown'],
+    ['install', 'codex', '--write'],
+    ['install', 'cursor', '--profile', 'school'],
+  ]) {
+    assert.throws(() =>
+      execFileSync(process.execPath, [cli, ...args], {
+        timeout: 10000,
+        env: { HOME: dir, PATH: dir, BLACKBOARD_MCP_HOME: dir },
+        stdio: 'pipe',
+      }),
+    );
+    assert.equal(readFileSync(stored, 'utf8'), 'sentinel');
+  }
+});
+
+test('generic install emits parseable JSON and switches never consume the client name', () => {
+  const cli = serverEntry().args[0]!;
+  const entry = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [cli, 'install', '--allow-writes', 'generic', '--account=campus', '--pack', 'planning'],
+      { encoding: 'utf8', env: { HOME: root, PATH: root }, stdio: 'pipe' },
+    ),
+  );
+  assert.ok(entry.args.includes('--allow-writes'));
+  assert.deepEqual(entry.args.slice(-5), ['--pack', 'planning', '--account', 'campus', '--allow-writes']);
+});
+
+test('offline preflight checks the requested supervised catalog without reading the account', async () => {
+  const { checkInstallation } = await import('../dist/lib/check.js');
+  assert.match(await checkInstallation('all', true), /98 tools with supervised actions/);
+  assert.match(await checkInstallation('core', true), /44 tools with supervised actions/);
+});
+
+test('named login and status distinguish verified identity, unavailable lifetime and expiration', () => {
+  const cli = serverEntry().args[0]!;
+  const dir = mkdtempSync(join(root, 'named-login-'));
+  const fixture = join(dir, 'provider.mjs');
+  writeFileSync(
+    fixture,
+    [
+      'globalThis.fetch=async(url,options)=>{',
+      "  if(url.origin!=='https://campus.example.invalid'||options.method!=='GET') throw new Error('Unexpected request');",
+      "  if(url.pathname.endsWith('/users/me')) return Response.json({id:process.env.OWNER});",
+      "  if(url.pathname.endsWith('/timeUntilBbSessionInactive')) return process.env.TTL==='denied' ? new Response('',{status:403}) : Response.json({seconds:Number(process.env.TTL)});",
+      "  throw new Error('Unexpected path');",
+      '};',
+    ].join('\n'),
+  );
+  function run(command: string[], ttl = 'denied', owner = '_1_1', input = '') {
+    const output = spawnSync(
+      process.execPath,
+      ['--import', fixture, cli, 'auth', ...command, '--account', 'campus'],
+      {
+        input,
+        encoding: 'utf8',
+        timeout: 15000,
+        env: {
+          HOME: dir,
+          PATH: dir,
+          BLACKBOARD_MCP_HOME: dir,
+          OWNER: owner,
+          TTL: ttl,
+          BLACKBOARD_MCP_LOG_LEVEL: 'silent',
+        },
+      },
+    );
+    assert.ifError(output.error);
+    assert.doesNotMatch(output.stderr + output.stdout, /never-log|_1_1|_2_1/);
+    return output;
+  }
+  const signedIn = run(
+    ['login', '--paste', '--no-browser', '--url', 'https://campus.example.invalid'],
+    'denied',
+    '_1_1',
+    'JSESSIONID=never-log\n\n',
+  );
+  assert.equal(signedIn.status, 0, signedIn.stderr);
+  assert.ok(existsSync(join(dir, 'accounts', 'campus', 'session.enc')));
+  assert.ok(!existsSync(join(dir, 'session.enc')));
+  const partial = run(['status']);
+  assert.equal(partial.status, 0, partial.stderr);
+  assert.match(partial.stderr, /Identity verified/);
+  assert.match(partial.stderr, /lifetime unavailable \(FORBIDDEN\)/);
+  assert.equal(run(['status'], '0').status, 1);
+  assert.equal(run(['status'], '300', '_2_1').status, 1);
+  assert.match(run(['status'], '1').stderr, /1 min/);
+});
+
+test('student ZIP quick start links resolve and its commands match the installer', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const setup = readFileSync(new URL('../setup.mjs', import.meta.url), 'utf8');
+  const commands = readme.match(/^node dist\/cli\.js .+$/gm);
+  assert.deepEqual(commands, [
+    'node dist/cli.js auth login --account campus --url https://tu-universidad.example.edu',
+    'node dist/cli.js auth status --account campus',
+    'node dist/cli.js install generic --account campus',
+  ]);
+  for (const command of commands) assert.ok(setup.includes(command), command);
+  for (const [, link] of readme.matchAll(/\]\(([^)]+)\)/g)) {
+    if (link?.startsWith('https://')) continue;
+    assert.match(link!, /^(guide\/[\w.-]+\.md|LICENSE)$/);
+    assert.ok(existsSync(new URL('../' + link, import.meta.url)), link);
+  }
 });

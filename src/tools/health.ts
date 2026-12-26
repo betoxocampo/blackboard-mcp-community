@@ -22,6 +22,7 @@ export async function readHealthStatus(loadClient: () => Promise<BlackboardClien
     const user = await http.json<BbUser>({ path: expand('self'), retries: 0, timeoutMs: 12_000, allowRefresh: false });
     availability = 'reachable';
     if (!user?.id || !http.session.user?.id || user.id !== http.session.user.id) {
+      http.invalidate();
       probeErrors.push(user?.id && http.session.user?.id ? 'ACCOUNT_MISMATCH' : 'ACCOUNT_UNVERIFIED');
       authentication = 'reauth_required';
       status = 'reauth_required';
